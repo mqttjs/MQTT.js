@@ -1670,6 +1670,60 @@ describe('MQTT 5.0', () => {
 		},
 	)
 
+	it('should refuse No Local on a shared subscription and send no SUBSCRIBE', async () => {
+		// [MQTT-3.8.3-4]: No Local on a Shared Subscription is a Protocol
+		// Error, so the broker would close the connection
+		const client = mqtt.connect({
+			host: 'localhost',
+			port: ports.PORTAND115,
+			protocolVersion: 5,
+			reconnectPeriod: 0,
+		})
+		await new Promise((resolve) => {
+			client.once('connect', resolve)
+		})
+		const sent: string[][] = []
+		client.on('packetsend', (packet) => {
+			if (packet.cmd === 'subscribe') {
+				sent.push(packet.subscriptions.map((sub) => sub.topic))
+			}
+		})
+		const subscribeError = (
+			topic: string | mqtt.ISubscriptionMap,
+			opts?: mqtt.IClientSubscribeOptions,
+		) =>
+			new Promise<Error | null>((resolve) => {
+				client.subscribe(topic, opts, (err) => resolve(err))
+			})
+
+		try {
+			const err1 = await subscribeError('$share/group/a', {
+				qos: 1,
+				nl: true,
+			})
+			assert.instanceOf(err1, Error)
+			const err2 = await subscribeError({
+				b: { qos: 0, nl: true },
+				'$share/group/c': { qos: 0, nl: true },
+			})
+			assert.instanceOf(err2, Error)
+			assert.deepEqual(sent, [], 'a SUBSCRIBE was sent')
+			assert.deepEqual(client['_resubscribeTopics'], {})
+
+			// No Local stays allowed on a non-shared subscription, and a
+			// shared subscription without it is still sent
+			assert.isNull(
+				await subscribeError({
+					b: { qos: 0, nl: true },
+					'$share/group/c': { qos: 0, nl: false },
+				}),
+			)
+			assert.deepEqual(sent, [['b', '$share/group/c']])
+		} finally {
+			await client.endAsync(true)
+		}
+	})
+
 	it(
 		'auth packet',
 		{

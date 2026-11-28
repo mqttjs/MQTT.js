@@ -1617,6 +1617,31 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// No Local on a Shared Subscription is a Protocol Error
+		// [MQTT-3.8.3-4]: the broker closes the connection, and the topic
+		// would be kept for every resubscribe after that
+		if (version === 5) {
+			const sharedNoLocal = topicsList.find((topic) => {
+				const subOpts = (
+					Array.isArray(topicObject) ? opts : topicObject[topic]
+				) as Partial<IClientSubscribeOptions> | undefined
+				return (
+					topic.startsWith('$share/') &&
+					typeof subOpts === 'object' &&
+					subOpts?.nl === true
+				)
+			})
+			if (sharedNoLocal !== undefined) {
+				setImmediate(
+					callback,
+					new Error(
+						`No Local is not allowed on shared subscription ${sharedNoLocal}`,
+					),
+				)
+				return this
+			}
+		}
+
 		if (this._checkDisconnecting(callback)) {
 			this.log('subscribe: discconecting true')
 			return this
