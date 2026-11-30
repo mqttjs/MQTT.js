@@ -847,6 +847,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// Send queued packets
 		this.on('connect', () => {
 			const { queue } = this
+			const queuedSubscriptions = new Set<string>()
 
 			const deliver = () => {
 				const entry = queue.shift()
@@ -854,7 +855,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				let packet = null
 
 				if (!entry) {
-					this._resubscribe()
+					this._resubscribe(queuedSubscriptions)
 					return
 				}
 
@@ -867,6 +868,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					}
 				}
 				if (send) {
+					if (packet.cmd === 'subscribe') {
+						for (const sub of packet.subscriptions)
+							queuedSubscriptions.add(sub.topic)
+					}
 					this._sendPacket(packet, (err) => {
 						if (entry.cb) {
 							entry.cb(err)
@@ -2201,12 +2206,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _flushVolatile() {
 		if (this.outgoing) {
+			// Unsent requests still belong to the offline queue, not the failed connection.
+			const queuedIds = new Set(
+				this.queue.map(({ packet }) => packet.messageId),
+			)
 			this.log(
 				'_flushVolatile :: deleting volatile messages from the queue and setting their callbacks as error function',
 			)
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
 					this.outgoing[messageId].volatile &&
+					!queuedIds.has(Number(messageId)) &&
 					typeof this.outgoing[messageId].cb === 'function'
 				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
@@ -2875,9 +2885,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * _resubscribe
 	 * @api private
 	 */
-	private _resubscribe() {
+	private _resubscribe(queuedSubscriptions = new Set<string>()) {
 		this.log('_resubscribe')
-		const _resubscribeTopicsKeys = Object.keys(this._resubscribeTopics)
+		const _resubscribeTopicsKeys = Object.keys(
+			this._resubscribeTopics,
+		).filter((topic) => !queuedSubscriptions.has(topic))
 		if (
 			!this._firstConnection &&
 			// Only resubscribe in case of clean connection or if the server does not have a stored session.
@@ -2909,8 +2921,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						})
 					}
 				} else {
-					this._resubscribeTopics.resubscribe = true
-					this.subscribe(this._resubscribeTopics)
+					const resubscribeTopics: ISubscriptionMap = {}
+					resubscribeTopics.resubscribe = true
+					for (const topic of _resubscribeTopicsKeys) {
+						resubscribeTopics[topic] =
+							this._resubscribeTopics[topic]
+					}
+					this.subscribe(resubscribeTopics)
 				}
 			} else {
 				this._resubscribeTopics = {}
