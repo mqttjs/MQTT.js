@@ -1553,7 +1553,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @param {Object} [opts] - optional subscription options, includes:
 	 *    {Number} qos - subscribe qos level
 	 * @param {Function} [callback] - function(err, granted){} where:
-	 *    {Error} err - subscription error (none at the moment!)
+	 *    {Error} err - subscription error, if any
 	 *    {Array} granted - array of {topic: 't', qos: 0}
 	 * @returns {MqttClient} this - for chaining
 	 * @api public
@@ -1615,31 +1615,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (invalidTopic !== null) {
 			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
 			return this
-		}
-
-		// No Local on a Shared Subscription is a Protocol Error
-		// [MQTT-3.8.3-4]: the broker closes the connection, and the topic
-		// would be kept for every resubscribe after that
-		if (version === 5) {
-			const sharedNoLocal = topicsList.find((topic) => {
-				const subOpts = (
-					Array.isArray(topicObject) ? opts : topicObject[topic]
-				) as Partial<IClientSubscribeOptions> | undefined
-				return (
-					topic.startsWith('$share/') &&
-					typeof subOpts === 'object' &&
-					subOpts?.nl === true
-				)
-			})
-			if (sharedNoLocal !== undefined) {
-				setImmediate(
-					callback,
-					new Error(
-						`No Local is not allowed on shared subscription ${sharedNoLocal}`,
-					),
-				)
-				return this
-			}
 		}
 
 		if (this._checkDisconnecting(callback)) {
@@ -1713,6 +1688,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				)
 				parseSub(topic, topicObject[topic])
 			})
+		}
+
+		// [MQTT-3.8.3-4] No Local on a Shared Subscription is a Protocol Error.
+		if (version === 5) {
+			const sharedNoLocal = subs.find(
+				(sub) => sub.nl && sub.topic.startsWith('$share/'),
+			)
+			if (sharedNoLocal) {
+				setImmediate(
+					callback,
+					new Error(
+						'No Local is not allowed on shared subscription ' +
+							sharedNoLocal.topic,
+					),
+				)
+				return this
+			}
 		}
 
 		if (!subs.length) {
