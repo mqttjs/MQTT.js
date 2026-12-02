@@ -1,5 +1,9 @@
 # Changelog
 
+### ⚠ Behaviour change
+
+* the ESM bundle (`dist/mqtt.esm.js`) no longer has `mqtt.default.default` or `mqtt.default.__esModule`. Both were tsc's `exports` object showing through and are not in the typings. `import mqtt from 'mqtt'` and `import { connect } from 'mqtt'` are unchanged ([#2084](https://github.com/mqttjs/MQTT.js/issues/2084))
+
 # [5.17.0](https://github.com/mqttjs/MQTT.js/compare/v5.16.1...v5.17.0) (2026-11-30)
 
 ### Bug Fixes
