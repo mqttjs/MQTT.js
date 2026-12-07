@@ -2742,7 +2742,7 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
-		'should not let the broker re-enable a disabled keepalive',
+		'should use the Server Keep Alive when keepalive is disabled (MQTT-3.2.2-21)',
 		{
 			timeout: 15000,
 		},
@@ -2759,12 +2759,18 @@ describe('MQTT 5.0', () => {
 				})
 			}
 
+			// the broker closes a connection silent for 1.5 times this
+			// (MQTT-3.1.2-22), so the client has to ping within it
 			const server2 = new MqttServer((serverClient) => {
 				serverClient.on('connect', () => {
 					serverClient.connack({
 						reasonCode: 0,
-						properties: { serverKeepAlive: 16 },
+						properties: { serverKeepAlive: 1 },
 					})
+				})
+				serverClient.on('pingreq', () => {
+					serverClient.pingresp()
+					finish()
 				})
 			}).listen(ports.PORTAND335)
 
@@ -2778,16 +2784,18 @@ describe('MQTT 5.0', () => {
 
 			const client = mqtt.connect(opts)
 			client.on('error', (error) => finish(error))
+			client.on('close', () =>
+				finish(new Error('closed before sending a PINGREQ')),
+			)
 			client.on('connect', () => {
 				try {
-					assert.strictEqual(client.keepalive, 0)
+					assert.strictEqual(client.keepalive, 1)
+					assert.strictEqual(client.keepaliveManager.keepalive, 1000)
+					// the configured value is left alone
 					assert.strictEqual(client.options.keepalive, 0)
-					// keepalive disabled means no manager at all, so no pings
-					assert.isNotOk(client.keepaliveManager)
 				} catch (err) {
 					return finish(err as Error)
 				}
-				finish()
 			})
 
 			// a test that times out never reaches `finish`, and would otherwise
