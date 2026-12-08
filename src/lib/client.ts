@@ -2033,6 +2033,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const closeStores = () => {
+			if (!force) {
+				// A graceful shutdown may have stopped waiting when the
+				// connection closed. Settle the callers while leaving the
+				// packets in the outgoing store for session resumption.
+				const publishCallbacks: PacketCallback[] = []
+				for (const messageId in this.outgoing) {
+					const entry = this.outgoing[messageId]
+					if (!entry.volatile) {
+						delete this.outgoing[messageId]
+						publishCallbacks.push(entry.cb)
+					}
+				}
+				for (const callback of publishCallbacks) {
+					callback(new Error('client disconnecting'))
+				}
+			}
+
 			this.log('end :: closeStores: closing incoming and outgoing stores')
 			this.disconnected = true
 			this._incomingQoS2Ids.clear()
