@@ -2033,6 +2033,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const closeStores = () => {
+			if (!force) {
+				// A graceful shutdown may have stopped waiting when the
+				// connection closed. Settle the callers while leaving the
+				// packets in the outgoing store for session resumption.
+				const publishCallbacks: PacketCallback[] = []
+				for (const messageId in this.outgoing) {
+					const entry = this.outgoing[messageId]
+					if (!entry.volatile) {
+						delete this.outgoing[messageId]
+						publishCallbacks.push(entry.cb)
+					}
+				}
+				for (const callback of publishCallbacks) {
+					callback(new Error('client disconnecting'))
+				}
+			}
+
 			this.log('end :: closeStores: closing incoming and outgoing stores')
 			this.disconnected = true
 			this._incomingQoS2Ids.clear()
@@ -2090,17 +2107,33 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
-		if (!force && Object.keys(this.outgoing).length > 0) {
-			// wait 10ms, just to be sure we received all of it
+		// acks only arrive on a live connection: without one, waiting for them
+		// would never end
+		if (!force && this.connected && Object.keys(this.outgoing).length > 0) {
 			this.log(
-				'end :: (%s) :: calling finish in 10ms once outgoing is empty',
+				'end :: (%s) :: waiting for %d acks or the connection to close',
 				this.options.clientId,
+				Object.keys(this.outgoing).length,
 			)
-			this.once('outgoingEmpty', setTimeout.bind(null, finish, 10))
+			// whichever fires first cancels the other
+			const onOutgoingEmpty = () => {
+				this.removeListener('close', onClose)
+				// wait 10ms, just to be sure we received all of it
+				setTimeout(finish, 10)
+			}
+			const onClose = () => {
+				this.log('end :: connection closed, not waiting for acks')
+				this.removeListener('outgoingEmpty', onOutgoingEmpty)
+				finish()
+			}
+			this.once('outgoingEmpty', onOutgoingEmpty)
+			this.once('close', onClose)
 		} else {
 			this.log(
-				'end :: (%s) :: immediately calling finish',
+				'end :: (%s) :: immediately calling finish (connected: %s, unacked: %d)',
 				this.options.clientId,
+				this.connected,
+				Object.keys(this.outgoing).length,
 			)
 			finish()
 		}
