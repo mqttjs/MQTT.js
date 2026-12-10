@@ -1,5 +1,29 @@
 # Changelog
 
+# [5.17.0](https://github.com/mqttjs/MQTT.js/compare/v5.16.1...v5.17.0) (2026-11-30)
+
+### Bug Fixes
+
+* add named exports to dist/mqtt.esm.js ([#2082](https://github.com/mqttjs/MQTT.js/issues/2082)) ([0ceae41](https://github.com/mqttjs/MQTT.js/commit/0ceae419ff0542105fa258b3ae9760798db7b44d)), closes [#2056](https://github.com/mqttjs/MQTT.js/issues/2056) [#2022](https://github.com/mqttjs/MQTT.js/issues/2022) [#2074](https://github.com/mqttjs/MQTT.js/issues/2074) [#2083](https://github.com/mqttjs/MQTT.js/issues/2083)
+* check outgoing PUBLISH against the CONNACK limits of the server ([#2119](https://github.com/mqttjs/MQTT.js/issues/2119)) ([da07af2](https://github.com/mqttjs/MQTT.js/commit/da07af26655cedf82be1b4301cc14987f62b59fd)), closes [#2103](https://github.com/mqttjs/MQTT.js/issues/2103) [#2104](https://github.com/mqttjs/MQTT.js/issues/2104) [#2092](https://github.com/mqttjs/MQTT.js/issues/2092) [#2097](https://github.com/mqttjs/MQTT.js/issues/2097) [#2098](https://github.com/mqttjs/MQTT.js/issues/2098)
+* **cli:** make `mqtt sub -H` show help ([#2078](https://github.com/mqttjs/MQTT.js/issues/2078)) ([a21e75d](https://github.com/mqttjs/MQTT.js/commit/a21e75dc867db462cb10cd41ec002a2c196bf67e))
+* close the connection when a packet fails to parse (GHSA-c7vh-4qgc-w67h) ([#2127](https://github.com/mqttjs/MQTT.js/issues/2127)) ([e1d7472](https://github.com/mqttjs/MQTT.js/commit/e1d7472b5565a0af1da56fa07d560dd51d8a1d30))
+* give an aliased inbound PUBLISH its topic name for every QoS ([#2115](https://github.com/mqttjs/MQTT.js/issues/2115)) ([1a29beb](https://github.com/mqttjs/MQTT.js/commit/1a29bebea638799398de6c2b40b7f7c155deab6e)), closes [#2099](https://github.com/mqttjs/MQTT.js/issues/2099)
+* never fall back to a transport without TLS for a secure protocol (GHSA-vp96-jq7h-5x6g) ([#2126](https://github.com/mqttjs/MQTT.js/issues/2126)) ([02cd5d0](https://github.com/mqttjs/MQTT.js/commit/02cd5d088903ba0f8dca1fb0c0728226a8e6456d))
+* never give a new packet an id that is still in flight ([#2118](https://github.com/mqttjs/MQTT.js/issues/2118)) ([e1a843c](https://github.com/mqttjs/MQTT.js/commit/e1a843ce90ad1013a7818168d14e763396d85dcb)), closes [#2095](https://github.com/mqttjs/MQTT.js/issues/2095)
+* per-topic suback failures and MQTT 5 unsuback reason codes ([#2117](https://github.com/mqttjs/MQTT.js/issues/2117)) ([ded7109](https://github.com/mqttjs/MQTT.js/commit/ded71092f4a5753b1119c03d8b2ab4a40e178e02)), closes [#2100](https://github.com/mqttjs/MQTT.js/issues/2100) [#2106](https://github.com/mqttjs/MQTT.js/issues/2106)
+* refuse a PUBLISH with Topic Alias 0 ([#2114](https://github.com/mqttjs/MQTT.js/issues/2114)) ([5b2db92](https://github.com/mqttjs/MQTT.js/commit/5b2db921314ee9999ef034a3468b6ea50b7fcb05)), closes [#2093](https://github.com/mqttjs/MQTT.js/issues/2093)
+* resend with DUP 1, and drop the sent messages of a lost MQTT 5 session ([#2120](https://github.com/mqttjs/MQTT.js/issues/2120)) ([635ffce](https://github.com/mqttjs/MQTT.js/commit/635ffced50d29341d29e1429b5f42c680e4c50fa)), closes [#2094](https://github.com/mqttjs/MQTT.js/issues/2094) [#1651](https://github.com/mqttjs/MQTT.js/issues/1651) [#2086](https://github.com/mqttjs/MQTT.js/issues/2086) [#2086](https://github.com/mqttjs/MQTT.js/issues/2086) [#2113](https://github.com/mqttjs/MQTT.js/issues/2113)
+* scope `forceNativeWebSocket` to the client that sets it ([#2116](https://github.com/mqttjs/MQTT.js/issues/2116)) ([0d31e9c](https://github.com/mqttjs/MQTT.js/commit/0d31e9cab8c528785256f3fc2b4fa66e10d9f785)), closes [#2050](https://github.com/mqttjs/MQTT.js/issues/2050)
+* send DUP 0 in a QoS 0 PUBLISH ([#2113](https://github.com/mqttjs/MQTT.js/issues/2113)) ([7d08173](https://github.com/mqttjs/MQTT.js/commit/7d08173114adfd130b080a5e9427534ba122ef9a)), closes [#2096](https://github.com/mqttjs/MQTT.js/issues/2096) [#2109](https://github.com/mqttjs/MQTT.js/issues/2109)
+* split url auth at the first colon so a password can contain one ([#2123](https://github.com/mqttjs/MQTT.js/issues/2123)) ([9073c63](https://github.com/mqttjs/MQTT.js/commit/9073c6370b02a5c51006cebc32f1b0e0a0b09ea0)), closes [#1927](https://github.com/mqttjs/MQTT.js/issues/1927)
+* strip the trailing colon from the protocol of an options object ([#2079](https://github.com/mqttjs/MQTT.js/issues/2079)) ([d46a365](https://github.com/mqttjs/MQTT.js/commit/d46a3654a0fc307934e7d53c519c0fc5416835bf))
+* **tls:** use the servername of each host of `servers` after a failover ([#2108](https://github.com/mqttjs/MQTT.js/issues/2108)) ([fa1694c](https://github.com/mqttjs/MQTT.js/commit/fa1694c0a2f8b0c5ad400fa6b2d39b9210eef466)), closes [#2101](https://github.com/mqttjs/MQTT.js/issues/2101) [#2051](https://github.com/mqttjs/MQTT.js/issues/2051) [#2051](https://github.com/mqttjs/MQTT.js/issues/2051)
+
+### Performance Improvements
+
+* skip the exact size count of a publish far below Maximum Packet Size ([#2128](https://github.com/mqttjs/MQTT.js/issues/2128)) ([61d7b34](https://github.com/mqttjs/MQTT.js/commit/61d7b34d0d7cbb8d3672865f8a53c1be7d58940c)), closes [#2119](https://github.com/mqttjs/MQTT.js/issues/2119) [#2119](https://github.com/mqttjs/MQTT.js/issues/2119) [#2119](https://github.com/mqttjs/MQTT.js/issues/2119) [#2119](https://github.com/mqttjs/MQTT.js/issues/2119) [#2119](https://github.com/mqttjs/MQTT.js/issues/2119)
+
 ## [5.16.1](https://github.com/mqttjs/MQTT.js/compare/v5.16.0...v5.16.1) (2026-10-14)
 
 ### Bug Fixes
