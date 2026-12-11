@@ -2,9 +2,12 @@ import { assert } from 'chai'
 import { describe, it } from 'node:test'
 import { MqttServer } from './server'
 import getPorts from './helpers/port_list'
+import Store from '../../src/lib/store'
 import mqtt, { type IClientPublishOptions, type MqttClient } from '../../src'
 
 const ports = getPorts(0)
+// nothing listens here: these cases run with the client offline
+const NO_BROKER = ports.PORTAND402
 
 // a string or binary field carries a 2 byte length (MQTT 5 1.5.4, 1.5.6)
 const maximum = 'x'.repeat(0xffff)
@@ -126,7 +129,7 @@ describe('field length limits', () => {
 			{ timeout: 5000 },
 			async () => {
 				const client = mqtt.connect({
-					port: ports.PORTAND402,
+					port: NO_BROKER,
 					reconnectPeriod: 0,
 					...(options as any),
 				})
@@ -223,13 +226,18 @@ describe('field length limits', () => {
 		['correlationData', { correlationData: Buffer.alloc(0x10000) }],
 		['userProperties', { userProperties: { [overlong]: 'v' } }],
 		['userProperties', { userProperties: { k: ['v', overlong] } }],
+		// mqtt-packet writes it as `toString()`: 3 UTF-8 bytes per 0xff byte
+		[
+			'userProperties',
+			{ userProperties: { k: Buffer.alloc(30000, 0xff) as any } },
+		],
 	] as [string, IClientPublishOptions['properties']][]) {
 		it(
 			`refuses an MQTT 5 PUBLISH with properties.${name} over 65535 bytes`,
 			{ timeout: 5000 },
 			async () => {
 				const client = mqtt.connect({
-					port: ports.PORTAND402,
+					port: NO_BROKER,
 					protocolVersion: 5,
 					reconnectPeriod: 0,
 				})
@@ -269,6 +277,139 @@ describe('field length limits', () => {
 				// the resubscribe after a reconnect is where it used to crash
 				await dropConnection(client)
 				assert.deepEqual(received, ['connect 0', 'connect 0'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	it(
+		'refuses an offline UNSUBSCRIBE with a topic over 65535 bytes instead of queueing it',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			const client = mqtt.connect({ port: ports.PORTAND403 })
+			try {
+				const err = await callbackError((cb) =>
+					client.unsubscribe(overlong, cb),
+				)
+				assert.strictEqual(
+					err?.message,
+					'Unsubscribe refused: topic must not exceed 65535 bytes',
+				)
+				// the queued UNSUBSCRIBE was sent from the CONNACK handler
+				await once(client, 'connect')
+				assert.deepEqual(received, ['connect 0'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	it(
+		'refuses an MQTT 5 SUBSCRIBE or UNSUBSCRIBE with a user property over 65535 bytes',
+		{ timeout: 5000 },
+		async () => {
+			const client = mqtt.connect({
+				port: NO_BROKER,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			client.on('error', () => {})
+			const properties = { userProperties: { k: overlong } }
+			try {
+				assert.strictEqual(
+					(
+						await callbackError((cb) =>
+							client.subscribe('t', { qos: 0, properties }, cb),
+						)
+					)?.message,
+					'Subscribe refused: properties.userProperties must not exceed 65535 bytes',
+				)
+				assert.deepEqual(client['_resubscribeTopics'], {})
+				assert.strictEqual(
+					(
+						await callbackError((cb) =>
+							client.unsubscribe('t', { properties }, cb),
+						)
+					)?.message,
+					'Unsubscribe refused: properties.userProperties must not exceed 65535 bytes',
+				)
+			} finally {
+				client.end(true)
+			}
+		},
+	)
+
+	it(
+		'ignores over-long properties on MQTT 3.1.1, which does not encode them',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			const client = mqtt.connect({ port: ports.PORTAND403 })
+			try {
+				await once(client, 'connect')
+				assert.notExists(
+					await callbackError((cb) =>
+						client.publish(
+							't',
+							'x',
+							{ qos: 1, properties: { contentType: overlong } },
+							cb,
+						),
+					),
+				)
+				assert.deepEqual(received, ['connect 0', 'publish 1'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	it(
+		'drops an over-long PUBLISH already in a persistent store and sends the rest',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			// what a store filled by an older version holds
+			const outgoingStore = new Store()
+			const put = (packet: any) =>
+				new Promise((resolve) => outgoingStore.put(packet, resolve))
+			await put({
+				cmd: 'publish',
+				topic: overlong,
+				payload: 'x',
+				qos: 1,
+				messageId: 1,
+			})
+			await put({
+				cmd: 'publish',
+				topic: 'ok',
+				payload: 'x',
+				qos: 1,
+				messageId: 2,
+			})
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				clean: false,
+				clientId: 'replay',
+				outgoingStore,
+			})
+			try {
+				await once(client, 'connect')
+				await new Promise((resolve) => {
+					setTimeout(resolve, 200)
+				})
+				assert.deepEqual(received, ['connect 0', 'publish 2'])
+				const gone = await new Promise((resolve) => {
+					outgoingStore.get({ messageId: 1 } as any, (err) =>
+						resolve(err),
+					)
+				})
+				assert.instanceOf(gone, Error)
 			} finally {
 				await new Promise((resolve) => client.end(true, resolve))
 				await close()
