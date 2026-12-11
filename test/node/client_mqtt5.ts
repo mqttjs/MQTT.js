@@ -2487,6 +2487,119 @@ describe('MQTT 5.0', () => {
 		},
 	)
 
+	// 3.2.2.3: a repeated CONNACK property other than User Property is a
+	// Protocol Error. mqtt-packet parses the repeat into an array.
+	const connackWithProperties = (properties: number[]) =>
+		Buffer.from([
+			0x20,
+			3 + properties.length,
+			0x00,
+			0x00,
+			properties.length,
+			...properties,
+		])
+	const userProperty = (value: string) => [
+		0x26,
+		...[0x00, 0x01, 0x6b], // key "k"
+		...[0x00, 0x01, value.charCodeAt(0)],
+	]
+
+	for (const { name, properties, port } of [
+		{
+			// the array reached KeepaliveManager as NaN and threw uncaught
+			name: 'serverKeepAlive',
+			properties: [0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+			port: ports.PORTAND353,
+		},
+		{
+			name: 'maximumQoS',
+			properties: [0x24, 0x01, 0x24, 0x00],
+			port: ports.PORTAND354,
+		},
+	]) {
+		it(
+			`should reject a CONNACK that repeats ${name} as a Protocol Error`,
+			{ timeout: 5000 },
+			function _test(t, done) {
+				const server2 = new MqttServer((serverClient) => {
+					serverClient.on('connect', () => {
+						serverClient.stream.write(
+							connackWithProperties(properties),
+						)
+					})
+				}).listen(port)
+				const client = mqtt.connect({
+					host: 'localhost',
+					port,
+					protocolVersion: 5,
+					reconnectPeriod: 0,
+				})
+				let error: ErrorWithReasonCode
+				const finish = (err?: Error) =>
+					client.end(true, () => server2.close(() => done(err)))
+				client.on('connect', () => {
+					finish(
+						new Error(
+							'a CONNACK with a repeated property connected',
+						),
+					)
+				})
+				client.on('error', (err: ErrorWithReasonCode) => {
+					error = err
+				})
+				client.on('close', () => {
+					try {
+						assert.strictEqual(error?.code, 130)
+						assert.include(
+							error.message,
+							`${name} included more than once`,
+						)
+						assert.isFalse(client.connected)
+					} catch (assertErr) {
+						return finish(assertErr as Error)
+					}
+					finish()
+				})
+			},
+		)
+	}
+
+	it(
+		'should accept a CONNACK that repeats a User Property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.stream.write(
+						connackWithProperties([
+							...userProperty('a'),
+							...userProperty('b'),
+						]),
+					)
+				})
+			}).listen(ports.PORTAND355)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND355,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			const finish = (err?: Error) =>
+				client.end(true, () => server2.close(() => done(err)))
+			client.on('error', finish)
+			client.on('connect', (connack) => {
+				try {
+					assert.deepEqual(connack.properties.userProperties, {
+						k: ['a', 'b'],
+					})
+				} catch (assertErr) {
+					return finish(assertErr as Error)
+				}
+				finish()
+			})
+		},
+	)
+
 	it(
 		'should not write CONNACK properties into the user options object',
 		{

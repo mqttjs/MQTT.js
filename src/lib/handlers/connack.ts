@@ -63,6 +63,28 @@ const handleConnack = (
 	clearTimeout(client['connackTimer'])
 	delete client['topicAliasSend']
 
+	// 3.2.2.3: each CONNACK property but User Property may appear at most once,
+	// a repeat is a Protocol Error. mqtt-packet parses a repeat into an array,
+	// and every reader below expects a single value: a repeated Server Keep
+	// Alive reached `KeepaliveManager` as NaN and threw out of this handler.
+	// Discard and tear down first, for the same reasons as the duplicate
+	// CONNACK above.
+	const repeated = Object.entries(packet.properties ?? {}).find(
+		([name, value]) => name !== 'userProperties' && Array.isArray(value),
+	)?.[0]
+	if (repeated) {
+		pump?.discardParsedPackets()
+		client['_cleanUp'](true)
+		client.emit(
+			'error',
+			new ErrorWithReasonCode(
+				`Protocol error: CONNACK property ${repeated} included more than once`,
+				130,
+			),
+		)
+		return
+	}
+
 	// Kept for the whole CONNACK, accepted or not: a refusal is where
 	// `reasonString` and `serverReference` show up, and they are the only
 	// explanation the application gets. Never merged into `options`, which
