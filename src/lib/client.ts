@@ -13,6 +13,7 @@ import mqttPacket, {
 	type QoS,
 	type ISubackPacket,
 	type IConnectPacket,
+	type UserProperties,
 } from 'mqtt-packet'
 import { type DuplexOptions, Writable } from 'readable-stream'
 import clone from 'rfdc/default'
@@ -102,6 +103,47 @@ const userPropertySize = (key: string, value: unknown) =>
 	typeof value === 'string'
 		? 5 + Buffer.byteLength(key) + Buffer.byteLength(value)
 		: Infinity
+
+/**
+ * True when a string or binary field does not fit its 2 byte length prefix
+ * (MQTT 5 1.5.4, 1.5.6). mqtt-packet does not check it: it throws mid-packet,
+ * after part of the packet is already on the stream.
+ */
+const isOverlong = (value: unknown) => {
+	if (typeof value === 'string') {
+		// a UTF-16 unit is at most 3 UTF-8 bytes: skip the count when it can't overflow
+		return value.length > 0xffff / 3 && Buffer.byteLength(value) > 0xffff
+	}
+	return ArrayBuffer.isView(value) && value.byteLength > 0xffff
+}
+
+/** Name of the first MQTT 5 property in `properties` that `isOverlong`. */
+const overlongProperty = (
+	properties: Record<string, any> | undefined,
+	prefix: string,
+): string | undefined => {
+	if (!properties) {
+		return undefined
+	}
+	const name = [
+		'contentType',
+		'responseTopic',
+		'correlationData',
+		'authenticationMethod',
+		'authenticationData',
+	].find((key) => isOverlong(properties[key]))
+	if (name) {
+		return `${prefix}.${name}`
+	}
+	for (const [key, value] of Object.entries(
+		(properties.userProperties ?? {}) as UserProperties,
+	)) {
+		if (isOverlong(key) || [value].flat().some(isOverlong)) {
+			return `${prefix}.userProperties`
+		}
+	}
+	return undefined
+}
 
 /**
  * Bytes `packet` takes on the wire at most, without encoding it. Must never be
@@ -1287,6 +1329,25 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._authenticationMethod =
 			connectPacket.properties?.authenticationMethod
 
+		// Checked here, not in the constructor: `transformWsUrl` may change
+		// the options before each reconnect. Writing the packet would throw
+		// out of the reconnect timer, which no caller can catch.
+		const overlong = this._overlongConnectField(connectPacket)
+		if (overlong) {
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor,
+			// before the caller can listen for `error`
+			nextTick(() =>
+				this.emit(
+					'error',
+					new Error(
+						`Connect refused: ${overlong} must not exceed 65535 bytes`,
+					),
+				),
+			)
+			return this
+		}
+
 		// avoid message queue
 		this._writePacket(connectPacket)
 
@@ -1634,6 +1695,21 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		opts = { ...defaultOpts, ...opts } as IClientSubscribeOptions
 
 		const { properties } = opts
+
+		// kept for resubscribe as well, where the throw comes from the CONNACK
+		// handler after a reconnect and no caller can catch it
+		const overlong = topicsList.some(isOverlong)
+			? 'topic'
+			: version === 5 && overlongProperty(properties, 'properties')
+		if (overlong) {
+			setImmediate(
+				callback,
+				new Error(
+					`Subscribe refused: ${overlong} must not exceed 65535 bytes`,
+				),
+			)
+			return this
+		}
 
 		const subs: ISubscriptionRequest[] = []
 
@@ -2524,9 +2600,43 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
-	/** Checks an outgoing MQTT 5 PUBLISH against the server CONNACK limits. */
+	/** Name of the first CONNECT field that `isOverlong`. */
+	private _overlongConnectField(packet: IConnectPacket): string | undefined {
+		const fields = {
+			clientId: packet.clientId,
+			username: packet.username,
+			password: packet.password,
+			'will.topic': packet.will?.topic,
+			'will.payload': packet.will?.payload,
+		}
+		const name = Object.keys(fields).find((key) => isOverlong(fields[key]))
+		if (name || this.options.protocolVersion !== 5) {
+			return name
+		}
+		return (
+			overlongProperty(packet.properties, 'properties') ||
+			overlongProperty(packet.will?.properties, 'will.properties')
+		)
+	}
+
+	/**
+	 * Checks an outgoing PUBLISH: field lengths, then for MQTT 5 the server
+	 * CONNACK limits. Runs again when a stored publish is replayed.
+	 */
 	private _checkOutgoingPublish(packet: Packet): Error | undefined {
-		if (this.options.protocolVersion !== 5 || packet.cmd !== 'publish') {
+		if (packet.cmd !== 'publish') {
+			return undefined
+		}
+		const overlong = isOverlong(packet.topic)
+			? 'topic'
+			: this.options.protocolVersion === 5 &&
+				overlongProperty(packet.properties, 'properties')
+		if (overlong) {
+			return new Error(
+				`Publish refused: ${overlong} must not exceed 65535 bytes`,
+			)
+		}
+		if (this.options.protocolVersion !== 5) {
 			return undefined
 		}
 		// [MQTT-3.3.4-6]
