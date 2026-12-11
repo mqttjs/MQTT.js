@@ -4,6 +4,9 @@ import TopicAliasSend from '../topic-alias-send'
 import { ErrorWithReasonCode, type PacketPump } from '../shared'
 import type MqttClient from '../client'
 
+/** MQTT 5 reason code 0x82 */
+const PROTOCOL_ERROR = 130
+
 // The pump callback is not among the arguments on purpose: `handlers/index.ts`
 // calls it once this handler returns, in a `finally`, so every path here is
 // covered including the ones that emit and throw.
@@ -28,7 +31,7 @@ const handleConnack = (
 	if (client['connackReceived']) {
 		const err = new ErrorWithReasonCode(
 			'Protocol error: duplicate CONNACK on the same network connection',
-			130,
+			PROTOCOL_ERROR,
 		)
 		// Drop the rest of the chunk, then tear down, then emit. The order is
 		// load-bearing on every step:
@@ -63,23 +66,21 @@ const handleConnack = (
 	clearTimeout(client['connackTimer'])
 	delete client['topicAliasSend']
 
-	// 3.2.2.3: each CONNACK property but User Property may appear at most once,
-	// a repeat is a Protocol Error. mqtt-packet parses a repeat into an array,
-	// and every reader below expects a single value: a repeated Server Keep
-	// Alive reached `KeepaliveManager` as NaN and threw out of this handler.
-	// Discard and tear down first, for the same reasons as the duplicate
-	// CONNACK above.
+	// 3.2.2.3: a repeated property other than User Property is a Protocol
+	// Error. Only the repeats mqtt-packet parses into an array are seen here:
+	// it overwrites, not arrays, a repeat whose first value is falsy.
 	const repeated = Object.entries(packet.properties ?? {}).find(
 		([name, value]) => name !== 'userProperties' && Array.isArray(value),
 	)?.[0]
 	if (repeated) {
+		client.log('_handleConnack :: property %s repeated', repeated)
 		pump?.discardParsedPackets()
 		client['_cleanUp'](true)
 		client.emit(
 			'error',
 			new ErrorWithReasonCode(
 				`Protocol error: CONNACK property ${repeated} included more than once`,
-				130,
+				PROTOCOL_ERROR,
 			),
 		)
 		return

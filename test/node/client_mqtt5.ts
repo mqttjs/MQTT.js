@@ -2488,30 +2488,36 @@ describe('MQTT 5.0', () => {
 	)
 
 	// 3.2.2.3: a repeated CONNACK property other than User Property is a
-	// Protocol Error. mqtt-packet parses the repeat into an array.
+	// Protocol Error.
 	const connackWithProperties = (properties: number[]) =>
 		Buffer.from([
 			0x20,
+			// flags, reason code and the property length byte
 			3 + properties.length,
 			0x00,
 			0x00,
 			properties.length,
 			...properties,
 		])
+	/** User Property "k" with a one-character value. */
 	const userProperty = (value: string) => [
 		0x26,
-		...[0x00, 0x01, 0x6b], // key "k"
-		...[0x00, 0x01, value.charCodeAt(0)],
+		0x00,
+		0x01,
+		0x6b,
+		0x00,
+		0x01,
+		value.charCodeAt(0),
 	]
 
 	for (const { name, properties, port } of [
 		{
-			// the array reached KeepaliveManager as NaN and threw uncaught
 			name: 'serverKeepAlive',
 			properties: [0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
 			port: ports.PORTAND353,
 		},
 		{
+			// a repeat that does not throw: it only disabled the QoS check
 			name: 'maximumQoS',
 			properties: [0x24, 0x01, 0x24, 0x00],
 			port: ports.PORTAND354,
@@ -2535,8 +2541,12 @@ describe('MQTT 5.0', () => {
 					reconnectPeriod: 0,
 				})
 				let error: ErrorWithReasonCode
-				const finish = (err?: Error) =>
+				let finished = false
+				const finish = (err?: Error) => {
+					if (finished) return
+					finished = true
 					client.end(true, () => server2.close(() => done(err)))
+				}
 				client.on('connect', () => {
 					finish(
 						new Error(
@@ -2563,6 +2573,61 @@ describe('MQTT 5.0', () => {
 			},
 		)
 	}
+
+	it(
+		'should drop a PUBLISH in the same chunk as a CONNACK with a repeated property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.stream.write(
+						Buffer.concat([
+							connackWithProperties([
+								0x13, 0x00, 0x05, 0x13, 0x00, 0x06,
+							]),
+							mqttPacket.generate(
+								{
+									cmd: 'publish',
+									topic: 'after/teardown',
+									payload: 'x',
+									qos: 0,
+									dup: false,
+									retain: false,
+								},
+								{ protocolVersion: 5 },
+							),
+						]),
+					)
+				})
+			}).listen(ports.PORTAND356)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND356,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			let delivered: string
+			client.on('error', () => {})
+			client.on('message', (topic) => {
+				delivered = topic
+			})
+			client.on('close', () => {
+				// the PUBLISH would be handled on the tick after the CONNACK
+				setImmediate(() =>
+					client.end(true, () =>
+						server2.close(() =>
+							done(
+								delivered &&
+									new Error(
+										`delivered ${delivered} after the teardown`,
+									),
+							),
+						),
+					),
+				)
+			})
+		},
+	)
 
 	it(
 		'should accept a CONNACK that repeats a User Property',
