@@ -2489,13 +2489,13 @@ describe('MQTT 5.0', () => {
 
 	// 3.2.2.3: a repeated CONNACK property other than User Property is a
 	// Protocol Error.
-	const connackWithProperties = (properties: number[]) =>
+	const connackWithProperties = (properties: number[], reasonCode = 0) =>
 		Buffer.from([
 			0x20,
 			// flags, reason code and the property length byte
 			3 + properties.length,
 			0x00,
-			0x00,
+			reasonCode,
 			properties.length,
 			...properties,
 		])
@@ -2517,7 +2517,7 @@ describe('MQTT 5.0', () => {
 			port: ports.PORTAND353,
 		},
 		{
-			// a repeat that does not throw: it only disabled the QoS check
+			// a repeat that does not throw: it only turns off the QoS check
 			name: 'maximumQoS',
 			properties: [0x24, 0x01, 0x24, 0x00],
 			port: ports.PORTAND354,
@@ -2599,10 +2599,10 @@ describe('MQTT 5.0', () => {
 						]),
 					)
 				})
-			}).listen(ports.PORTAND356)
+			}).listen(ports.PORTAND355)
 			const client = mqtt.connect({
 				host: 'localhost',
-				port: ports.PORTAND356,
+				port: ports.PORTAND355,
 				protocolVersion: 5,
 				reconnectPeriod: 0,
 			})
@@ -2630,6 +2630,45 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
+		'should not reconnect after a refused CONNACK that repeats a property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			let connects = 0
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					connects++
+					serverClient.stream.write(
+						// 0x86 Bad User Name or Password
+						connackWithProperties(
+							[0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+							0x86,
+						),
+					)
+				})
+			}).listen(ports.PORTAND357)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND357,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+			})
+			client.on('error', () => {})
+			client.once('close', () => {
+				setTimeout(() => {
+					client.end(true, () =>
+						server2.close(() =>
+							done(
+								connects !== 1 &&
+									new Error(`connected ${connects} times`),
+							),
+						),
+					)
+				}, 200)
+			})
+		},
+	)
+
+	it(
 		'should accept a CONNACK that repeats a User Property',
 		{ timeout: 5000 },
 		function _test(t, done) {
@@ -2642,10 +2681,10 @@ describe('MQTT 5.0', () => {
 						]),
 					)
 				})
-			}).listen(ports.PORTAND355)
+			}).listen(ports.PORTAND356)
 			const client = mqtt.connect({
 				host: 'localhost',
-				port: ports.PORTAND355,
+				port: ports.PORTAND356,
 				protocolVersion: 5,
 				reconnectPeriod: 0,
 			})

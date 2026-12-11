@@ -67,14 +67,23 @@ const handleConnack = (
 	delete client['topicAliasSend']
 
 	// 3.2.2.3: a repeated property other than User Property is a Protocol
-	// Error. Only the repeats mqtt-packet parses into an array are seen here:
-	// it overwrites, not arrays, a repeat whose first value is falsy.
+	// Error. mqtt-packet keeps only the last value of a repeat whose first
+	// value is falsy, so that one passes this check.
 	const repeated = Object.entries(packet.properties ?? {}).find(
 		([name, value]) => name !== 'userProperties' && Array.isArray(value),
 	)?.[0]
 	if (repeated) {
-		client.log('_handleConnack :: property %s repeated', repeated)
+		client.log(
+			'_handleConnack :: property %s repeated, reason code %d',
+			repeated,
+			rc,
+		)
+		// same order as the duplicate CONNACK above
 		pump?.discardParsedPackets()
+		// a refusal keeps its `reconnectOnConnackError` gate, as below
+		if (rc > 0 && !options.reconnectOnConnackError) {
+			client['reconnectSuppressed'] = true
+		}
 		client['_cleanUp'](true)
 		client.emit(
 			'error',
