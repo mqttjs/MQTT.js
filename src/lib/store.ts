@@ -74,7 +74,7 @@ export default class Store implements IStore {
 		return this._inflights === null
 	}
 
-	/** @internal makes a store emptied by close() usable again */
+	/** @internal connect() reuses a clean store from options after end() */
 	open() {
 		if (this._inflights === null) {
 			this._inflights = new Map()

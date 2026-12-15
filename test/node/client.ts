@@ -1110,6 +1110,31 @@ describe('MqttClient', () => {
 		)
 
 		it(
+			'QoS 1 publish works after end() and reconnect() with a clean store',
+			{
+				timeout: 5000,
+			},
+			async function _test(t) {
+				const outgoingStore = new mqtt.Store()
+				client = await mqtt.connectAsync({
+					...config,
+					reconnectPeriod: 0,
+					outgoingStore,
+				})
+				try {
+					await client.endAsync()
+					await new Promise<void>((resolve) => {
+						client.once('connect', () => resolve())
+						client.reconnect({ outgoingStore })
+					})
+					await client.publishAsync('t', 'x', { qos: 1 })
+				} finally {
+					await client.endAsync()
+				}
+			},
+		)
+
+		it(
 			'connect() reopens the stores when end() ran during a pending reconnect',
 			{
 				timeout: 5000,
