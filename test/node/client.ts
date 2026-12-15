@@ -1085,7 +1085,7 @@ describe('MqttClient', () => {
 					)
 				})
 				const subscribed = new Promise<Error | null>((resolve) => {
-					client.subscribe('topic', (err) => resolve(err))
+					client.subscribe(['topic', 'topic2'], (err) => resolve(err))
 				})
 
 				const [pubErr, subErr] = await Promise.all([
@@ -1096,9 +1096,14 @@ describe('MqttClient', () => {
 				assert.equal(pubErr?.message, 'Connection closed')
 				assert.equal(subErr?.message, 'Connection closed')
 				assert.lengthOf(client.queue, 0, 'nothing should be queued')
+				// _resubscribe() skips the first connection, so check the map
+				assert.isEmpty(
+					Object.keys(client['_resubscribeTopics']),
+					'the failed subscribe should not be resubscribed',
+				)
+				assert.isEmpty(client.messageIdToTopic)
 
-				// neither the failed publish nor the failed subscribe is sent,
-				// and the subscribe is not resubscribed either
+				// neither the failed publish nor the failed subscribe is sent
 				const received: string[] = []
 				server.once('client', (serverClient) => {
 					serverClient.on('publish', () => received.push('publish'))
