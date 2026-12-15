@@ -2220,7 +2220,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.disconnecting = true
 
 		// No connection is left to acknowledge queued requests, so fail them now.
-		if (!this.connected) {
+		if (this._closedStreams.has(this.stream)) {
 			this._flushVolatile()
 		}
 
@@ -2336,28 +2336,24 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _flushVolatile() {
 		if (this.outgoing) {
 			// Unsent requests keep their callbacks only while a reconnect will deliver them.
-			const queuedIds = new Set<string>()
-			if (
-				!this.disconnecting &&
-				!this.reconnectSuppressed &&
-				this.options.reconnectPeriod > 0
-			) {
-				for (const { packet } of this.queue) {
-					if (
-						packet.cmd === 'subscribe' ||
-						packet.cmd === 'unsubscribe'
-					) {
-						queuedIds.add(String(packet.messageId))
-					}
-				}
-			}
+			const keptIds = new Set(
+				this._willReconnect()
+					? this.queue
+							.filter(
+								({ packet }) =>
+									packet.cmd === 'subscribe' ||
+									packet.cmd === 'unsubscribe',
+							)
+							.map(({ packet }) => String(packet.messageId))
+					: [],
+			)
 			this.log(
 				'_flushVolatile :: deleting volatile messages from the queue and setting their callbacks as error function',
 			)
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
 					this.outgoing[messageId].volatile &&
-					!queuedIds.has(messageId) &&
+					!keptIds.has(messageId) &&
 					typeof this.outgoing[messageId].cb === 'function'
 				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
@@ -2445,16 +2441,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/** True when a closed connection will be retried automatically. */
+	private _willReconnect() {
+		return (
+			!this.disconnecting &&
+			!this.reconnectSuppressed &&
+			this.options.reconnectPeriod > 0
+		)
+	}
+
 	/**
 	 * _setupReconnect - setup reconnect timer
 	 */
 	private _setupReconnect() {
-		if (
-			!this.disconnecting &&
-			!this.reconnectSuppressed &&
-			!this.reconnectTimer &&
-			this.options.reconnectPeriod > 0
-		) {
+		if (this._willReconnect() && !this.reconnectTimer) {
 			if (!this.reconnecting) {
 				this.log('_setupReconnect :: emit `offline` state')
 				this.emit('offline')
@@ -3111,7 +3111,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				topicsToResubscribe[topic] = this._resubscribeTopics[topic]
 			}
 		}
-		const _resubscribeTopicsKeys = Object.keys(topicsToResubscribe)
+		const topicKeys = Object.keys(topicsToResubscribe)
 		if (
 			!this._firstConnection &&
 			// Only resubscribe in case of clean connection or if the server does not have a stored session.
@@ -3120,24 +3120,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			(this.options.clean ||
 				(this.options.protocolVersion >= 4 &&
 					!this.connackPacket.sessionPresent)) &&
-			_resubscribeTopicsKeys.length > 0
+			topicKeys.length > 0
 		) {
 			if (this.options.resubscribe) {
 				if (this.options.protocolVersion === 5) {
 					this.log('_resubscribe: protocolVersion 5')
-					for (
-						let topicI = 0;
-						topicI < _resubscribeTopicsKeys.length;
-						topicI++
-					) {
+					for (let topicI = 0; topicI < topicKeys.length; topicI++) {
 						const resubscribeTopic: ISubscriptionMap =
 							Object.create(null)
-						resubscribeTopic[_resubscribeTopicsKeys[topicI]] =
-							topicsToResubscribe[_resubscribeTopicsKeys[topicI]]
+						resubscribeTopic[topicKeys[topicI]] =
+							topicsToResubscribe[topicKeys[topicI]]
 						this._subscribe(resubscribeTopic, true, {
 							properties:
-								resubscribeTopic[_resubscribeTopicsKeys[topicI]]
-									.properties,
+								resubscribeTopic[topicKeys[topicI]].properties,
 						})
 					}
 				} else {
