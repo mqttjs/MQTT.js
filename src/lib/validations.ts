@@ -9,8 +9,7 @@
  * @returns {Boolean} If the topic is valid, returns true. Otherwise, returns false.
  */
 export function validateTopic(topic: string): boolean {
-	// for Rule #3: a broker closes the connection on an empty topic filter,
-	// and `subscribe()` would keep it for every resubscribe after that
+	// for Rule #3: brokers close the connection on an empty topic filter
 	if (topic.length === 0) {
 		return false
 	}
