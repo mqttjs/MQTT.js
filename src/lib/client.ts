@@ -2827,12 +2827,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.emit('packetsend', packet)
 
-		// after packetsend: its listeners can destroy the stream
-		if (this.stream.destroyed) {
-			cb?.(new Error('Connection closed'))
-			return
-		}
-
 		this.log('_writePacket :: writing to stream')
 		const result = mqttPacket.writeToStream(
 			packet,
@@ -2844,7 +2838,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log(
 				'_writePacket :: handle events on `drain` once through callback.',
 			)
-			// a stream destroyed before `drain` only emits `close`
+			// a destroyed stream never emits `drain`, and writing to one returns false
 			const stream = this.stream
 			const onDrain = () => {
 				stream.removeListener('close', onClose)
