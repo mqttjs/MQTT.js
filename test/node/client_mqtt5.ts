@@ -4114,16 +4114,29 @@ describe('MQTT 5.0', () => {
 				})
 
 				serverClient.on('puback', (packet) => {
-					assert.strictEqual(packet.reasonCode, 128)
+					let failure: Error | undefined
+					try {
+						assert.strictEqual(packet.reasonCode, 128)
+						assert.deepEqual(delivered, [])
+					} catch (err) {
+						failure = err as Error
+					}
 					client.end(true, (err1) => {
 						serverThatSendsErrors.close((err2) => {
-							done(err1 || err2)
+							done(failure || err1 || err2)
 						})
 					})
 				})
 			})
 
 			const client = mqtt.connect(opts)
+			// a refused message must not reach the application
+			const delivered: string[] = []
+			client.on('message', (topic) => delivered.push(`message ${topic}`))
+			client.handleMessage = (packet, callback) => {
+				delivered.push(`handleMessage ${packet.topic}`)
+				callback()
+			}
 			client.once('connect', () => {
 				client.subscribe('a/b', { qos: 1 })
 			})
@@ -4272,6 +4285,13 @@ describe('MQTT 5.0', () => {
 				},
 			}
 			const client = mqtt.connect(opts)
+			// a refused message must not reach the application
+			const delivered: string[] = []
+			client.on('message', (topic) => delivered.push(`message ${topic}`))
+			client.handleMessage = (packet, callback) => {
+				delivered.push(`handleMessage ${packet.topic}`)
+				callback()
+			}
 			client.once('connect', () => {
 				client.subscribe('a/b', { qos: 1 })
 			})
@@ -4287,10 +4307,16 @@ describe('MQTT 5.0', () => {
 				})
 
 				serverClient.on('pubrec', (packet) => {
-					assert.strictEqual(packet.reasonCode, 128)
+					let failure: Error | undefined
+					try {
+						assert.strictEqual(packet.reasonCode, 128)
+						assert.deepEqual(delivered, [])
+					} catch (err) {
+						failure = err as Error
+					}
 					client.end(true, (err1) => {
 						serverThatSendsErrors.close((err2) => {
-							done(err1 || err2)
+							done(failure || err1 || err2)
 						})
 					})
 				})
