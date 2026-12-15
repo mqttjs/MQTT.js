@@ -65,7 +65,7 @@ describe('browser bundle', () => {
 		)
 	})
 
-	it('exports the same names from the ESM bundle as build/index.js (#2074)', async () => {
+	it('builds the ESM bundle from src with the same exports as build/index.js (#2074)', async () => {
 		const { metafile } = await build({
 			...esmOptions,
 			write: false,

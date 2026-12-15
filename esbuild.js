@@ -6,8 +6,7 @@ const path = require('path')
 const { version } = require('./package.json');
 
 const outdir = 'dist'
-// IIFE and min bundles: the tsc output. ESM bundle: the TypeScript source, so the
-// named exports are bindings to the declarations, not copies of one CommonJS object (#2074)
+// ESM from src: named exports are live bindings, not copies of a CommonJS object (#2074)
 const cjsEntry = './build/index.js'
 const esmEntry = './src/index.ts'
 
