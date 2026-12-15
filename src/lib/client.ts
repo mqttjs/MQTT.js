@@ -1309,6 +1309,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log('(%s)stream :: on close', this.options.clientId)
 			this._closedStreams.add(stream)
 			this._flushVolatile()
+			// end() waits for this, and no ack can arrive on a closed stream
+			if (this.disconnecting && Object.keys(this.outgoing).length === 0) {
+				this.emit('outgoingEmpty')
+			}
 			this.log('stream: emit close to MqttClient')
 			this.emit('close')
 		})

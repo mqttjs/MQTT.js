@@ -153,6 +153,45 @@ describe('subscriptions queued while offline', () => {
 		},
 	)
 	it(
+		'ends when the retry open at end() fails without a CONNACK',
+		{ timeout: 5000 },
+		async (t) => {
+			let connects = 0
+			const client = await rawBroker(
+				t,
+				(socket, packet) => {
+					if (packet.cmd !== 'connect') return
+					connects++
+					if (connects === 1) {
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'connack',
+								returnCode: 0,
+								sessionPresent: false,
+							}),
+						)
+					} else if (connects === 2) {
+						socket.destroy()
+					} else {
+						setTimeout(() => socket.destroy(), 50)
+					}
+				},
+				{ reconnectPeriod: 60_000 },
+			)
+			await once(client, 'connect')
+			client.stream.destroy()
+			await once(client, 'close')
+			const queued = client.subscribeAsync('queued')
+			const failed = once(client, 'close')
+			client.reconnect()
+			await failed
+			client.reconnect()
+			const rejected = rejects(queued, /Connection closed/)
+			await client.endAsync()
+			await rejected
+		},
+	)
+	it(
 		'sends a queued subscription when end() runs before the CONNACK',
 		{ timeout: 5000 },
 		async (t) => {
