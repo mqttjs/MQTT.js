@@ -2219,6 +2219,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
+		// No connection is left to acknowledge queued requests, so fail them now.
+		if (!this.connected) {
+			this._flushVolatile()
+		}
+
 		if (!force && Object.keys(this.outgoing).length > 0) {
 			// wait 10ms, just to be sure we received all of it
 			this.log(
@@ -2330,10 +2335,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _flushVolatile() {
 		if (this.outgoing) {
-			// Unsent requests still belong to the offline queue, not the failed connection.
-			const queuedIds = new Set(
-				this.queue.map(({ packet }) => packet.messageId),
-			)
+			// Unsent requests wait in the offline queue for the next connection, unless end() gave it up.
+			const queuedIds = new Set<number>()
+			if (!this.disconnecting) {
+				for (const { packet } of this.queue) {
+					if (
+						packet.cmd === 'subscribe' ||
+						packet.cmd === 'unsubscribe'
+					)
+						queuedIds.add(packet.messageId)
+				}
+			}
 			this.log(
 				'_flushVolatile :: deleting volatile messages from the queue and setting their callbacks as error function',
 			)
@@ -3083,11 +3095,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * _resubscribe
 	 * @api private
 	 */
-	private _resubscribe(queuedSubscriptions = new Set<string>()) {
+	private _resubscribe(queuedSubscriptions: Set<string>) {
 		this.log('_resubscribe')
-		const _resubscribeTopicsKeys = Object.keys(
-			this._resubscribeTopics,
-		).filter((topic) => !queuedSubscriptions.has(topic))
+		// a topic the offline queue already subscribed needs no second SUBSCRIBE
+		const resubscribeTopics: ISubscriptionMap = Object.create(null)
+		for (const topic of Object.keys(this._resubscribeTopics)) {
+			if (queuedSubscriptions.has(topic)) {
+				this.log('_resubscribe: %s already sent from the queue', topic)
+			} else {
+				resubscribeTopics[topic] = this._resubscribeTopics[topic]
+			}
+		}
+		const _resubscribeTopicsKeys = Object.keys(resubscribeTopics)
 		if (
 			!this._firstConnection &&
 			// Only resubscribe in case of clean connection or if the server does not have a stored session.
@@ -3109,9 +3128,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						const resubscribeTopic: ISubscriptionMap =
 							Object.create(null)
 						resubscribeTopic[_resubscribeTopicsKeys[topicI]] =
-							this._resubscribeTopics[
-								_resubscribeTopicsKeys[topicI]
-							]
+							resubscribeTopics[_resubscribeTopicsKeys[topicI]]
 						this._subscribe(resubscribeTopic, true, {
 							properties:
 								resubscribeTopic[_resubscribeTopicsKeys[topicI]]
@@ -3119,12 +3136,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						})
 					}
 				} else {
-					const resubscribeTopics: ISubscriptionMap =
-						Object.create(null)
-					for (const topic of _resubscribeTopicsKeys) {
-						resubscribeTopics[topic] =
-							this._resubscribeTopics[topic]
-					}
 					this._subscribe(resubscribeTopics, true)
 				}
 			} else {
