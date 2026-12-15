@@ -5,6 +5,7 @@ import { assert } from 'chai'
 import sinon from 'sinon'
 import fs from 'fs'
 import { once } from 'events'
+import { Readable } from 'stream'
 import levelStore from 'mqtt-level-store'
 import {
 	generate,
@@ -1546,6 +1547,102 @@ export default function abstractTest(server, config, ports) {
 					})
 				})
 			})
+		})
+
+		/** A Store whose stream answers each read on a later tick, like one backed by a database. */
+		const asyncOutgoingStore = (packets: any[]) => {
+			const store = new Store({ clean: false })
+			packets.forEach((packet) => store.put(packet, () => {}))
+			store.createStream = () => {
+				let i = 0
+				return new Readable({
+					objectMode: true,
+					read() {
+						setImmediate(() => {
+							this.push(i < packets.length ? packets[i++] : null)
+						})
+					},
+				}) as any
+			}
+			return store
+		}
+
+		/** Connects with `outgoingStore`, sends `new` and subscribes right after CONNACK, records what the server gets. */
+		const sendAfterConnack = (
+			outgoingStore: Store,
+			expected: string[],
+			done: DoneCallback,
+		) => {
+			const { check, finish, deadline } = guardDone(done)
+			const received: string[] = []
+			const server2 = serverBuilder(config.protocol, (serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.connack(resumedConnack(2))
+				})
+				serverClient.on('publish', (packet) => {
+					serverClient.puback({ messageId: packet.messageId })
+					received.push(`publish ${packet.payload.toString()}`)
+				})
+				serverClient.on('subscribe', (packet) => {
+					serverClient.suback({
+						messageId: packet.messageId,
+						granted: [0],
+					})
+					received.push('subscribe')
+				})
+			})
+
+			server2.listen(ports.PORTAND114, () => {
+				const client = connect({
+					port: ports.PORTAND114,
+					host: 'localhost',
+					clean: false,
+					clientId: 'cid1',
+					reconnectPeriod: 0,
+					outgoingStore,
+				})
+				client.on('packetreceive', (packet) => {
+					if (packet.cmd === 'connack') {
+						setImmediate(() => {
+							client.publish('test', 'new', { qos: 1 })
+							client.subscribe('test', () => {
+								client.end(false, (err) => {
+									check(() => {
+										assert.deepEqual(received, expected)
+									})
+									finish(err)
+								})
+							})
+						})
+					}
+				})
+				deadline(5000, `server got only ${received}`)
+			})
+		}
+
+		it('should not let new packets overtake the replay of an asynchronous outgoing store', function _test(t, done) {
+			const old = {
+				cmd: 'publish',
+				topic: 'test',
+				payload: Buffer.from('old'),
+				qos: 1,
+				retain: false,
+				dup: true,
+				messageId: 1,
+			}
+			sendAfterConnack(
+				asyncOutgoingStore([old]),
+				['publish old', 'publish new', 'subscribe'],
+				done,
+			)
+		})
+
+		it('should release new packets once an empty asynchronous outgoing store ends', function _test(t, done) {
+			sendAfterConnack(
+				asyncOutgoingStore([]),
+				['publish new', 'subscribe'],
+				done,
+			)
 		})
 
 		it('should call cb if an outgoing QoS 0 message is not sent', function _test(t, done) {

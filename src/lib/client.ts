@@ -3190,6 +3190,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this._packetIdsDuringStoreProcessing = {}
 			}
 
+			// true from stream creation to clearStoreProcessing: new packets queue behind the replay
+			this._storeProcessing = true
+
 			this.once('close', remove)
 			outStore.on('error', (err) => {
 				clearStoreProcessing()
@@ -3214,8 +3217,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					outStore.once('readable', storeDeliver)
 					return
 				}
-
-				this._storeProcessing = true
 
 				// Skip already processed store packets
 				if (this._packetIdsDuringStoreProcessing[packet2.messageId]) {
