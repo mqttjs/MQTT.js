@@ -167,7 +167,7 @@ describe('field length limits', () => {
 					'Publish refused: topic must not exceed 65535 bytes',
 				)
 				assert.deepEqual(client.outgoing, {})
-				// the store replay after a reconnect is where it used to crash
+				// the store replays what it holds after a reconnect
 				await dropConnection(client)
 				// '€' is 3 UTF-8 bytes: 21845 of them are exactly the limit
 				const limit = '€'.repeat(21845)
@@ -220,20 +220,30 @@ describe('field length limits', () => {
 		},
 	)
 
-	for (const [name, properties] of [
-		['contentType', { contentType: overlong }],
-		['responseTopic', { responseTopic: overlong }],
-		['correlationData', { correlationData: Buffer.alloc(0x10000) }],
-		['userProperties', { userProperties: { [overlong]: 'v' } }],
-		['userProperties', { userProperties: { k: ['v', overlong] } }],
+	for (const [name, label, properties] of [
+		['contentType', 'a string', { contentType: overlong }],
+		// mqtt-packet writes each element as its own property
+		['contentType', 'an array element', { contentType: [overlong] as any }],
+		[
+			'correlationData',
+			'a Buffer',
+			{ correlationData: Buffer.alloc(0x10000) },
+		],
+		['userProperties', 'a key', { userProperties: { [overlong]: 'v' } }],
+		[
+			'userProperties',
+			'an array value',
+			{ userProperties: { k: ['v', overlong] } },
+		],
 		// mqtt-packet writes it as `toString()`: 3 UTF-8 bytes per 0xff byte
 		[
 			'userProperties',
+			'a Buffer value',
 			{ userProperties: { k: Buffer.alloc(30000, 0xff) as any } },
 		],
-	] as [string, IClientPublishOptions['properties']][]) {
+	] as [string, string, IClientPublishOptions['properties']][]) {
 		it(
-			`refuses an MQTT 5 PUBLISH with properties.${name} over 65535 bytes`,
+			`refuses an MQTT 5 PUBLISH with properties.${name} over 65535 bytes (${label})`,
 			{ timeout: 5000 },
 			async () => {
 				const client = mqtt.connect({
@@ -274,7 +284,7 @@ describe('field length limits', () => {
 					'Subscribe refused: topic must not exceed 65535 bytes',
 				)
 				assert.deepEqual(client['_resubscribeTopics'], {})
-				// the resubscribe after a reconnect is where it used to crash
+				// a reconnect resubscribes what `_resubscribeTopics` holds
 				await dropConnection(client)
 				assert.deepEqual(received, ['connect 0', 'connect 0'])
 			} finally {
@@ -298,7 +308,7 @@ describe('field length limits', () => {
 					err?.message,
 					'Unsubscribe refused: topic must not exceed 65535 bytes',
 				)
-				// the queued UNSUBSCRIBE was sent from the CONNACK handler
+				// a queued UNSUBSCRIBE would be sent from the CONNACK handler
 				await once(client, 'connect')
 				assert.deepEqual(received, ['connect 0'])
 			} finally {
@@ -344,11 +354,21 @@ describe('field length limits', () => {
 	)
 
 	it(
-		'ignores over-long properties on MQTT 3.1.1, which does not encode them',
+		'ignores over-long CONNECT and PUBLISH properties on MQTT 3.1.1, which does not encode them',
 		{ timeout: 5000 },
 		async () => {
 			const { received, close } = broker(ports.PORTAND403)
-			const client = mqtt.connect({ port: ports.PORTAND403 })
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				properties: { userProperties: { k: overlong } },
+				will: {
+					topic: 'w',
+					payload: Buffer.from('x'),
+					qos: 0,
+					retain: false,
+					properties: { contentType: overlong },
+				},
+			})
 			try {
 				await once(client, 'connect')
 				assert.notExists(
@@ -398,11 +418,13 @@ describe('field length limits', () => {
 				clientId: 'replay',
 				outgoingStore,
 			})
-			try {
-				await once(client, 'connect')
-				await new Promise((resolve) => {
-					setTimeout(resolve, 200)
+			const acked = new Promise<void>((resolve) => {
+				client.on('packetreceive', (packet) => {
+					if (packet.cmd === 'puback') resolve()
 				})
+			})
+			try {
+				await acked
 				assert.deepEqual(received, ['connect 0', 'publish 2'])
 				const gone = await new Promise((resolve) => {
 					outgoingStore.get({ messageId: 1 } as any, (err) =>

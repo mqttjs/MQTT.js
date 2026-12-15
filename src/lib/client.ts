@@ -119,8 +119,7 @@ const isOverlong = (value: unknown) => {
 }
 
 /** mqtt-packet writes a user property key or value as its `toString()`. */
-const isOverlongPairPart = (value: unknown) =>
-	isOverlong(typeof value === 'string' ? value : String(value))
+const isOverlongPart = (part: unknown) => isOverlong(String(part))
 
 /**
  * Name of the first MQTT 5 property that `isOverlong`. Walks the keys without
@@ -133,7 +132,12 @@ const overlongProperty = (
 	for (const name in properties) {
 		const value = properties[name]
 		if (name !== 'userProperties') {
-			if (isOverlong(value)) {
+			// mqtt-packet writes each element of an array value as a property
+			if (
+				Array.isArray(value)
+					? value.some(isOverlong)
+					: isOverlong(value)
+			) {
 				return `${prefix}.${name}`
 			}
 			continue
@@ -141,10 +145,10 @@ const overlongProperty = (
 		for (const key in value) {
 			const pairValue = value[key]
 			if (
-				isOverlongPairPart(key) ||
+				isOverlongPart(key) ||
 				(Array.isArray(pairValue)
-					? pairValue.some(isOverlongPairPart)
-					: isOverlongPairPart(pairValue))
+					? pairValue.some(isOverlongPart)
+					: isOverlongPart(pairValue))
 			) {
 				return `${prefix}.userProperties`
 			}
@@ -2621,8 +2625,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			'will.payload': packet.will?.payload,
 		}
 		const name = Object.keys(fields).find((key) => isOverlong(fields[key]))
-		if (name || this.options.protocolVersion !== 5) {
+		if (name) {
 			return name
+		}
+		// 3.1 and 3.1.1 do not encode properties
+		if (this.options.protocolVersion !== 5) {
+			return undefined
 		}
 		return (
 			overlongProperty(packet.properties, 'properties') ||
@@ -2731,7 +2739,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/** Fails a refused publish, freeing its message id and store entry. */
 	private _failPublish(packet: IPublishPacket, err: Error, cb: DoneCallback) {
-		this.log('_failPublish :: %s', err.message)
+		this.log(
+			'_failPublish :: messageId %d, topic %s: %s',
+			packet.messageId,
+			packet.topic?.slice(0, 64),
+			err.message,
+		)
 		const { messageId } = packet
 		const entry = packet.qos > 0 ? this.outgoing[messageId] : undefined
 		if (!entry) {
