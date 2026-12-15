@@ -1549,46 +1549,31 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
-		it('should not let a new publish overtake the replay of an asynchronous outgoing store', function _test(t, done) {
-			// the stream answers each read from a later tick, like a store backed by a database
-			class AsyncStore extends Store {
-				private readonly packets: any[] = []
-
-				put(packet: any, cb: DoneCallback) {
-					this.packets.push(packet)
-					return super.put(packet, cb)
-				}
-
-				createStream() {
-					const { packets } = this
-					let i = 0
-					return new Readable({
-						objectMode: true,
-						read() {
-							setImmediate(() => {
-								this.push(
-									i < packets.length ? packets[i++] : null,
-								)
-							})
-						},
-					}) as any
-				}
+		/** A Store whose stream answers each read on a later tick, like one backed by a database. */
+		const asyncOutgoingStore = (packets: any[]) => {
+			const store = new Store({ clean: false })
+			packets.forEach((packet) => store.put(packet, () => {}))
+			store.createStream = () => {
+				let i = 0
+				return new Readable({
+					objectMode: true,
+					read() {
+						setImmediate(() => {
+							this.push(i < packets.length ? packets[i++] : null)
+						})
+					},
+				}) as any
 			}
+			return store
+		}
 
-			const outgoingStore = new AsyncStore({ clean: false })
-			outgoingStore.put(
-				{
-					cmd: 'publish',
-					topic: 'test',
-					payload: Buffer.from('old'),
-					qos: 1,
-					retain: false,
-					dup: true,
-					messageId: 1,
-				} as any,
-				() => {},
-			)
-
+		/** Connects with `outgoingStore`, sends `new` and subscribes right after CONNACK, records what the server gets. */
+		const sendAfterConnack = (
+			outgoingStore: Store,
+			expected: string[],
+			done: DoneCallback,
+		) => {
+			const { check, finish, deadline } = guardDone(done)
 			const received: string[] = []
 			const server2 = serverBuilder(config.protocol, (serverClient) => {
 				serverClient.on('connect', () => {
@@ -1596,23 +1581,19 @@ export default function abstractTest(server, config, ports) {
 				})
 				serverClient.on('publish', (packet) => {
 					serverClient.puback({ messageId: packet.messageId })
-					received.push(packet.payload.toString())
-					if (received.length === 2) {
-						client.end(false, (err) => {
-							try {
-								assert.deepEqual(received, ['old', 'new'])
-								done(err)
-							} catch (e) {
-								done(e)
-							}
-						})
-					}
+					received.push(`publish ${packet.payload.toString()}`)
+				})
+				serverClient.on('subscribe', (packet) => {
+					serverClient.suback({
+						messageId: packet.messageId,
+						granted: [0],
+					})
+					received.push('subscribe')
 				})
 			})
 
-			let client: mqtt.MqttClient | null = null
 			server2.listen(ports.PORTAND114, () => {
-				client = connect({
+				const client = connect({
 					port: ports.PORTAND114,
 					host: 'localhost',
 					clean: false,
@@ -1624,10 +1605,44 @@ export default function abstractTest(server, config, ports) {
 					if (packet.cmd === 'connack') {
 						setImmediate(() => {
 							client.publish('test', 'new', { qos: 1 })
+							client.subscribe('test', () => {
+								client.end(false, (err) => {
+									check(() => {
+										assert.deepEqual(received, expected)
+									})
+									finish(err)
+								})
+							})
 						})
 					}
 				})
+				deadline(5000, `server got only ${received}`)
 			})
+		}
+
+		it('should not let new packets overtake the replay of an asynchronous outgoing store', function _test(t, done) {
+			const old = {
+				cmd: 'publish',
+				topic: 'test',
+				payload: Buffer.from('old'),
+				qos: 1,
+				retain: false,
+				dup: true,
+				messageId: 1,
+			}
+			sendAfterConnack(
+				asyncOutgoingStore([old]),
+				['publish old', 'publish new', 'subscribe'],
+				done,
+			)
+		})
+
+		it('should release new packets once an empty asynchronous outgoing store ends', function _test(t, done) {
+			sendAfterConnack(
+				asyncOutgoingStore([]),
+				['publish new', 'subscribe'],
+				done,
+			)
 		})
 
 		it('should call cb if an outgoing QoS 0 message is not sent', function _test(t, done) {
