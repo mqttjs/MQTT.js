@@ -20,7 +20,7 @@ const WSS_OPTIONS = [
 ]
 
 function buildUrl(opts: IClientOptions, client: MqttClient) {
-	const host = formatUrlHost(opts.hostname || opts.host || 'localhost')
+	const host = formatUrlHost(opts.hostname)
 	let url = `${opts.protocol}://${host}:${opts.port}${opts.path}`
 	if (typeof opts.transformWsUrl === 'function') {
 		url = opts.transformWsUrl(url, opts, client)

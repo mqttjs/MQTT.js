@@ -120,15 +120,7 @@ export const nextTick =
 			}
 
 export function formatUrlHost(host: string): string {
-	if (
-		typeof host === 'string' &&
-		host.includes(':') &&
-		!host.startsWith('[') &&
-		!host.endsWith(']')
-	) {
-		return `[${host}]`
-	}
-	return host
+	return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports

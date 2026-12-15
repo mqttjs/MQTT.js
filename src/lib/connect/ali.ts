@@ -49,7 +49,7 @@ function setDefaultOpts(opts: IClientOptions) {
 
 function buildUrl(opts: IClientOptions, client: MqttClient) {
 	const protocol = opts.protocol === 'alis' ? 'wss' : 'ws'
-	const host = formatUrlHost(opts.hostname || opts.host || 'localhost')
+	const host = formatUrlHost(opts.hostname)
 	let url = `${protocol}://${host}${opts.path}`
 	if (opts.port && opts.port !== 80 && opts.port !== 443) {
 		url = `${protocol}://${host}:${opts.port}${opts.path}`
