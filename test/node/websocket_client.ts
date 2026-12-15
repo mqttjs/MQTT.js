@@ -260,7 +260,7 @@ describe('Websocket Client', () => {
 		)
 
 		it(
-			'should use the path of each servers entry, fall back to the url path, and drop it for tcp',
+			'should use the path of each servers entry, fall back to the options path, and drop it for tcp',
 			{
 				timeout: 15000,
 			},
@@ -282,8 +282,9 @@ describe('Websocket Client', () => {
 				const reached: string[] = []
 
 				const client = mqtt.connect(
-					`ws://localhost:${ports.PORTAND41}/base`,
+					`mqtt://localhost:${ports.PORTAND42}`,
 					{
+						path: '/base',
 						servers: [
 							{
 								port: ports.PORTAND41,
@@ -295,6 +296,7 @@ describe('Websocket Client', () => {
 								port: ports.PORTAND42,
 								host: 'localhost',
 								protocol: 'mqtt',
+								path: '/ignored',
 							},
 							{
 								port: ports.PORTAND43,

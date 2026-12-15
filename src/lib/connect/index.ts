@@ -90,8 +90,7 @@ function stripProtocolColon(protocol: MqttProtocol): MqttProtocol {
 	return protocol?.replace(/:$/, '').toLowerCase() as MqttProtocol
 }
 
-// Only ws/wx and unix sockets use `path`; on tcp it makes Node open an IPC
-// socket instead of host:port. See https://github.com/mqttjs/MQTT.js/pull/1874
+// on tcp a `path` makes Node open an IPC socket instead of host:port (#1874)
 function dropUnusedPath(opts: IClientOptions) {
 	if (
 		!opts.unixSocket &&
@@ -159,7 +158,9 @@ function connect(
 	if (opts.unixSocket) {
 		opts.protocol = opts.protocol.replace('+unix', '') as MqttProtocol
 	}
-	// url.parse could return path (for example when url ends with a `/`)
+
+	// a servers entry without its own path falls back to this one
+	const defaultPath = opts.path
 	dropUnusedPath(opts)
 
 	// merge in the auth options if supplied
@@ -254,9 +255,6 @@ function connect(
 	if (opts.protocol) {
 		opts.defaultProtocol = opts.protocol
 	}
-
-	// a servers entry without its own path keeps the one from the url or options
-	const defaultPath = opts.path
 
 	function wrapper(client: MqttClient) {
 		if (opts.servers) {
