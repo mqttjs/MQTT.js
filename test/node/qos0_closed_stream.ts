@@ -90,6 +90,30 @@ for (const when of [
 }
 
 it(
+	'completes a QoS 0 publish that waits for drain',
+	{ timeout: TEST_TIMEOUT },
+	async (t) => {
+		const client = await connectedClient(t)
+		const closeListenersBefore = client.stream.listenerCount('close')
+		const drainListenersBefore = client.stream.listenerCount('drain')
+		let waited = false
+		const sent = new Promise<void>((resolve, reject) => {
+			client.publish(
+				'test/topic',
+				Buffer.alloc(4 * 1024 * 1024),
+				{ qos: 0 },
+				(err) => (err ? reject(err) : resolve()),
+			)
+			waited = client.stream.listenerCount('drain') > drainListenersBefore
+		})
+		await sent
+		assert.isTrue(waited, 'the write must wait for drain')
+		// the drain path must drop the `close` listener it added
+		assert.equal(client.stream.listenerCount('close'), closeListenersBefore)
+	},
+)
+
+it(
 	'keeps a QoS 1 publish in outgoing when the stream is destroyed',
 	{ timeout: TEST_TIMEOUT },
 	async (t) => {
