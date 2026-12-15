@@ -914,7 +914,25 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.on('connect', () => {
 			const { queue } = this
 
+			// a callback that runs synchronously sets `pending` and lets the
+			// loop below send the next entry, so a long queue can't overflow the stack
+			let delivering = false
+			let pending = false
 			const deliver = () => {
+				pending = true
+				if (delivering) return
+				delivering = true
+				try {
+					while (pending) {
+						pending = false
+						deliverNext()
+					}
+				} finally {
+					delivering = false
+				}
+			}
+
+			const deliverNext = () => {
 				const entry = queue.shift()
 				this.log('deliver :: entry %o', entry)
 				let packet = null
@@ -937,6 +955,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						if (entry.cb) {
 							entry.cb(err)
 						}
+						// the connection dropped: the next `connect` flushes the rest
+						if (!this.connected) return
 						deliver()
 					})
 				} else {
@@ -2838,7 +2858,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log(
 				'_writePacket :: handle events on `drain` once through callback.',
 			)
-			this.stream.once('drain', cb)
+			// writing to a destroyed stream returns false and no `drain` will come: settle on `close`
+			const stream = this.stream
+			const onDrain = () => {
+				stream.removeListener('close', onClose)
+				cb()
+			}
+			const onClose = () => {
+				stream.removeListener('drain', onDrain)
+				cb(new Error('Connection closed'))
+			}
+			stream.once('drain', onDrain)
+			stream.once('close', onClose)
 		} else if (cb) {
 			this.log('_writePacket :: invoking cb')
 			cb()
