@@ -648,6 +648,12 @@ Publish a message to a topic
   - `cbStorePut` - `function ()`, fired when message is put into `outgoingStore` if QoS is `1` or `2`.
 - `callback` - `function (err, packet)`, fired when the QoS handling completes,
   or at the next tick if QoS 0. An error occurs if client is disconnecting.
+  If a graceful `end()` (not `end(true)`) closes the client before a QoS 1 or 2
+  message is acknowledged, the callback gets `client disconnected before the
+  message was acknowledged`. The message is kept only by an `outgoingStore`
+  created with `clean: false`: when that store is passed back to `reconnect()`
+  on a resumed session, it is sent again, so do not publish it again yourself.
+  With the default store the message is dropped.
 
 <a name="publish-async"></a>
 
@@ -720,7 +726,9 @@ Close the client, accepts the following options:
 
 - `force`: passing it to true will close the client right away, without
   waiting for the in-flight messages to be acked. This parameter is
-  optional.
+  optional. Without it, `end()` waits for the acks only while connected and
+  stops waiting when the connection closes; unacked QoS 1 and 2 publishes
+  then fail as described in [`publish`](#publish).
 - `options`: options of disconnect.
   - `reasonCode`: Disconnect Reason Code `number`
   - `properties`: `object`
