@@ -96,30 +96,98 @@ async function fixture(
 	return { client, sockets, subscriptions, unsubscriptions }
 }
 
+/** A client on a broker that answers MQTT 3.1.1 packets with `onPacket`. */
+async function rawBroker(
+	t: TestContext,
+	onPacket: (socket: net.Socket, packet: mqttPacket.Packet) => void,
+	options: { reconnectPeriod?: number } = {},
+) {
+	const server = net.createServer((socket) => {
+		socket.on('error', () => {})
+		const parser = mqttPacket.parser({ protocolVersion: 4 })
+		socket.on('data', (data) => parser.parse(data))
+		parser.on('packet', (packet) => onPacket(socket, packet))
+	})
+	server.listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	const client = new MqttClient(
+		() => net.connect((server.address() as AddressInfo).port, '127.0.0.1'),
+		options,
+	)
+	client.on('error', () => {})
+	t.after(async () => {
+		await client.endAsync(true)
+		await new Promise<void>((resolve) => server.close(() => resolve()))
+	})
+	return client
+}
+
 describe('subscriptions queued while offline', () => {
 	it(
 		'fails a queued subscription when no reconnect will follow',
 		{ timeout: 5000 },
 		async (t) => {
-			const server = net.createServer((socket) => socket.destroy())
-			server.listen(0, '127.0.0.1')
-			await once(server, 'listening')
-			const client = new MqttClient(
-				() =>
-					net.connect(
-						(server.address() as AddressInfo).port,
-						'127.0.0.1',
-					),
-				{ reconnectPeriod: 0 },
-			)
-			client.on('error', () => {})
-			t.after(async () => {
-				await client.endAsync(true)
-				await new Promise<void>((resolve) =>
-					server.close(() => resolve()),
-				)
+			const client = await rawBroker(t, (socket) => socket.destroy(), {
+				reconnectPeriod: 0,
 			})
 			await rejects(client.subscribeAsync('queued'), /Connection closed/)
+		},
+	)
+	it(
+		'fails a queued subscription when the broker refuses the connection',
+		{ timeout: 5000 },
+		async (t) => {
+			const client = await rawBroker(t, (socket, packet) => {
+				if (packet.cmd === 'connect') {
+					// 5: not authorized, which suppresses the automatic reconnect
+					socket.write(
+						mqttPacket.generate({
+							cmd: 'connack',
+							returnCode: 5,
+							sessionPresent: false,
+						}),
+					)
+				}
+			})
+			await rejects(client.subscribeAsync('queued'), /Connection closed/)
+		},
+	)
+	it(
+		'sends a queued subscription when end() runs before the CONNACK',
+		{ timeout: 5000 },
+		async (t) => {
+			const subscribed: string[] = []
+			const client = await rawBroker(t, (socket, packet) => {
+				if (packet.cmd === 'connect') {
+					setTimeout(() => {
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'connack',
+								returnCode: 0,
+								sessionPresent: false,
+							}),
+						)
+					}, 50)
+				} else if (packet.cmd === 'subscribe') {
+					subscribed.push(
+						...packet.subscriptions.map((sub) => sub.topic),
+					)
+					socket.write(
+						mqttPacket.generate({
+							cmd: 'suback',
+							messageId: packet.messageId,
+							granted: [0],
+						}),
+					)
+				}
+			})
+			let result: string | null | undefined
+			client.subscribe('queued', (err) => {
+				result = err?.message ?? null
+			})
+			await client.endAsync()
+			assert.strictEqual(result, null)
+			assert.deepEqual(subscribed, ['queued'])
 		},
 	)
 	for (const version of [4, 5] as const) {
