@@ -913,7 +913,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// Send queued packets
 		this.on('connect', () => {
 			const { queue } = this
-			const queuedSubscriptions = new Set<string>()
+			const queuedTopics = new Set<string>()
 
 			const deliver = () => {
 				const entry = queue.shift()
@@ -921,7 +921,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				let packet = null
 
 				if (!entry) {
-					this._resubscribe(queuedSubscriptions)
+					this._resubscribe(queuedTopics)
 					return
 				}
 
@@ -936,7 +936,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				if (send) {
 					if (packet.cmd === 'subscribe') {
 						for (const sub of packet.subscriptions)
-							queuedSubscriptions.add(sub.topic)
+							queuedTopics.add(sub.topic)
 					}
 					this._sendPacket(packet, (err) => {
 						if (entry.cb) {
@@ -2348,7 +2348,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					: [],
 			)
 			this.log(
-				'_flushVolatile :: deleting volatile messages from the queue and setting their callbacks as error function',
+				'_flushVolatile :: failing volatile callbacks, keeping %d queued for the reconnect',
+				keptIds.size,
 			)
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
@@ -3100,12 +3101,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * _resubscribe
 	 * @api private
 	 */
-	private _resubscribe(queuedSubscriptions: Set<string>) {
+	private _resubscribe(queuedTopics: Set<string>) {
 		this.log('_resubscribe')
 		// a topic the offline queue already subscribed needs no second SUBSCRIBE
 		const topicsToResubscribe: ISubscriptionMap = Object.create(null)
 		for (const topic of Object.keys(this._resubscribeTopics)) {
-			if (queuedSubscriptions.has(topic)) {
+			if (queuedTopics.has(topic)) {
 				this.log('_resubscribe: %s already sent from the queue', topic)
 			} else {
 				topicsToResubscribe[topic] = this._resubscribeTopics[topic]

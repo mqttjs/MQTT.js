@@ -96,7 +96,7 @@ async function fixture(
 	return { client, sockets, subscriptions, unsubscriptions }
 }
 
-/** A client on a broker that answers MQTT 3.1.1 packets with `onPacket`. */
+/** Starts a broker that answers MQTT 3.1.1 packets with `onPacket`, and a client on it. */
 async function rawBroker(
 	t: TestContext,
 	onPacket: (socket: net.Socket, packet: mqttPacket.Packet) => void,
@@ -267,8 +267,9 @@ describe('subscriptions queued while offline', () => {
 				const failed = once(client, 'close')
 				client.reconnect()
 				await failed
+				const rejected = rejects(queued, /Connection closed/)
 				await client.endAsync()
-				await rejects(queued, /Connection closed/)
+				await rejected
 			},
 		)
 		it(
