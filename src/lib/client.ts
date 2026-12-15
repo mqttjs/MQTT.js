@@ -1537,18 +1537,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		const { qos, retain, dup, properties, cbStorePut } = opts
 
-		// The Topic Name of a PUBLISH must not contain wildcard characters
-		// [MQTT-3.3.2-2]. A broker may close the connection on one, and a QoS
-		// 1/2 PUBLISH would then stay in the outgoing store and be sent again,
-		// and the connection closed again, on every reconnect.
-		if (typeof topic === 'string' && /[+#]/.test(topic)) {
-			setImmediate(
-				callback || this.noop,
-				new Error(`Invalid topic ${topic}`),
-			)
-			return this
-		}
-
 		if (this._checkDisconnecting(callback)) {
 			return this
 		}
@@ -2720,8 +2708,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	}
 
 	/**
-	 * Checks an outgoing PUBLISH: field lengths, then for MQTT 5 the server
-	 * CONNACK limits. Runs again when a stored publish is replayed.
+	 * Checks an outgoing PUBLISH: field lengths and wildcards, then for MQTT 5
+	 * the server CONNACK limits. Runs again when a stored publish is replayed.
 	 */
 	private _checkOutgoingPublish(packet: Packet): Error | undefined {
 		if (packet.cmd !== 'publish') {
@@ -2730,6 +2718,16 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const overlong = this._overlongField(packet.topic, packet.properties)
 		if (overlong) {
 			return overlongError('Publish', overlong)
+		}
+		// [MQTT-3.3.2-2]; a broker may close the connection on one
+		const { topic } = packet
+		if (
+			typeof topic === 'string' &&
+			(topic.includes('+') || topic.includes('#'))
+		) {
+			return new Error(
+				'Publish refused: Topic Name must not contain wildcard characters',
+			)
 		}
 		if (this.options.protocolVersion !== 5) {
 			return undefined

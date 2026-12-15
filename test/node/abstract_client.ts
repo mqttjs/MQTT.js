@@ -1893,22 +1893,65 @@ export default function abstractTest(server, config, ports) {
 				client.publish('a/+', 'b', opts, (err1) => {
 					client.publish('a/#', 'b', opts, (err2) => {
 						check(() => {
-							assert.instanceOf(err1, Error)
-							assert.strictEqual(
-								err1.message,
-								'Invalid topic a/+',
-							)
-							assert.instanceOf(err2, Error)
-							assert.strictEqual(
-								err2.message,
-								'Invalid topic a/#',
-							)
+							const refused =
+								'Publish refused: Topic Name must not contain wildcard characters'
+							assert.strictEqual(err1?.message, refused)
+							assert.strictEqual(err2?.message, refused)
 							assert.isEmpty(client.outgoing)
 						})
 						client.end((err) => finish(err))
 					})
 				})
 			})
+		})
+
+		it('should drop a stored publish with a wildcard topic on replay and send the rest', function _test(t, done) {
+			const { check, finish } = guardDone(done)
+			// what a store filled by an older version holds
+			const outgoingStore = new Store({ clean: false })
+			const sent: string[] = []
+			outgoingStore.put(
+				{
+					cmd: 'publish',
+					topic: 'a/+',
+					payload: 'x',
+					qos: 1,
+					messageId: 1,
+				} as any,
+				() => {
+					outgoingStore.put(
+						{
+							cmd: 'publish',
+							topic: 'ok',
+							payload: 'x',
+							qos: 1,
+							messageId: 2,
+						} as any,
+						() => {
+							const client = connect({
+								clean: false,
+								clientId: 'wildcard-replay',
+								outgoingStore,
+							})
+							client.on('packetsend', (packet) => {
+								if (packet.cmd !== 'publish') return
+								sent.push(packet.topic)
+								if (packet.topic !== 'ok') return
+								outgoingStore.get(
+									{ messageId: 1 } as any,
+									(err) => {
+										check(() => {
+											assert.deepEqual(sent, ['ok'])
+											assert.instanceOf(err, Error)
+										})
+										client.end(true, (err2) => finish(err2))
+									},
+								)
+							})
+						},
+					)
+				},
+			)
 		})
 
 		it('should fire a callback (qos 0)', function _test(t, done) {
