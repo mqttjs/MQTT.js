@@ -11,6 +11,7 @@ import mqttPacket, {
 } from 'mqtt-packet'
 import mqtt, { type ErrorWithReasonCode } from '../../src'
 import { EventEmitter } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import handlePacket from '../../src/lib/handlers'
 
 const ports = getPorts(1)
@@ -2973,7 +2974,7 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
-		'should use the Server Keep Alive when keepalive is disabled (MQTT-3.2.2-21)',
+		'should use the Server Keep Alive when keepalive is disabled',
 		{
 			timeout: 15000,
 		},
@@ -2990,8 +2991,6 @@ describe('MQTT 5.0', () => {
 				})
 			}
 
-			// the broker closes a connection silent for 1.5 times this
-			// (MQTT-3.1.2-22), so the client has to ping within it
 			const server2 = new MqttServer((serverClient) => {
 				serverClient.on('connect', () => {
 					serverClient.connack({
@@ -3022,7 +3021,6 @@ describe('MQTT 5.0', () => {
 				try {
 					assert.strictEqual(client.keepalive, 1)
 					assert.strictEqual(client.keepaliveManager.keepalive, 1000)
-					// the configured value is left alone
 					assert.strictEqual(client.options.keepalive, 0)
 				} catch (err) {
 					return finish(err as Error)
@@ -3039,6 +3037,39 @@ describe('MQTT 5.0', () => {
 			})
 		},
 	)
+
+	it('should keep the configured keepalive on a Server Keep Alive of 0', function _test(t, done) {
+		const server2 = new MqttServer((serverClient) => {
+			serverClient.on('connect', () => {
+				serverClient.connack({
+					reasonCode: 0,
+					properties: { serverKeepAlive: 0 },
+				})
+			})
+		}).listen(0)
+
+		const client = mqtt.connect({
+			host: 'localhost',
+			port: (server2.address() as AddressInfo).port,
+			protocolVersion: 5,
+			keepalive: 30,
+			reconnectPeriod: 0,
+		})
+		t.after(() => {
+			client.end(true)
+			server2.close()
+		})
+		client.on('error', (error) => done(error))
+		client.on('connect', () => {
+			try {
+				assert.strictEqual(client.keepalive, 30)
+				assert.strictEqual(client.keepaliveManager.keepalive, 30000)
+			} catch (err) {
+				return done(err as Error)
+			}
+			done()
+		})
+	})
 
 	it(
 		'should reconnect after receiving a packet over the configured maximum size',
