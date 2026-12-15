@@ -21,7 +21,8 @@ let browserProtocols: Record<string, StreamBuilder> = null
 
 function loadNodeProtocols(): Record<string, StreamBuilder> {
 	if (!nodeProtocols) {
-		nodeProtocols = {}
+		// null prototype: a `constructor://` URL must hit the unknown-protocol fallback
+		nodeProtocols = Object.create(null)
 		nodeProtocols.ws = require('./ws').streamBuilder
 		nodeProtocols.wss = require('./ws').streamBuilder
 
@@ -36,7 +37,7 @@ function loadNodeProtocols(): Record<string, StreamBuilder> {
 
 function loadBrowserProtocols(): Record<string, StreamBuilder> {
 	if (!browserProtocols) {
-		browserProtocols = {}
+		browserProtocols = Object.create(null)
 		browserProtocols.ws = require('./ws').browserStreamBuilder
 		browserProtocols.wss = require('./ws').browserStreamBuilder
 
