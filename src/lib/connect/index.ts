@@ -90,6 +90,18 @@ function stripProtocolColon(protocol: MqttProtocol): MqttProtocol {
 	return protocol?.replace(/:$/, '').toLowerCase() as MqttProtocol
 }
 
+// Only ws/wx and unix sockets use `path`; on tcp it makes Node open an IPC
+// socket instead of host:port. See https://github.com/mqttjs/MQTT.js/pull/1874
+function dropUnusedPath(opts: IClientOptions) {
+	if (
+		!opts.unixSocket &&
+		!opts.protocol?.startsWith('ws') &&
+		!opts.protocol?.startsWith('wx')
+	) {
+		delete opts.path
+	}
+}
+
 /**
  * connect - connect to an MQTT broker.
  */
@@ -146,15 +158,9 @@ function connect(
 
 	if (opts.unixSocket) {
 		opts.protocol = opts.protocol.replace('+unix', '') as MqttProtocol
-	} else if (
-		!opts.protocol?.startsWith('ws') &&
-		!opts.protocol?.startsWith('wx')
-	) {
-		// consider path only with ws protocol or unix socket
-		// url.parse could return path (for example when url ends with a `/`)
-		// that could break the connection. See https://github.com/mqttjs/MQTT.js/pull/1874
-		delete opts.path
 	}
+	// url.parse could return path (for example when url ends with a `/`)
+	dropUnusedPath(opts)
 
 	// merge in the auth options if supplied
 	parseAuthOptions(opts)
@@ -249,6 +255,9 @@ function connect(
 		opts.defaultProtocol = opts.protocol
 	}
 
+	// a servers entry without its own path keeps the one from the url or options
+	const defaultPath = opts.path
+
 	function wrapper(client: MqttClient) {
 		if (opts.servers) {
 			if (
@@ -258,14 +267,14 @@ function connect(
 				client._reconnectCount = 0
 			}
 
-			opts.host = opts.servers[client._reconnectCount].host
-			opts.port = opts.servers[client._reconnectCount].port
-			opts.path = opts.servers[client._reconnectCount].path
-			opts.protocol = !opts.servers[client._reconnectCount].protocol
+			const server = opts.servers[client._reconnectCount]
+			opts.host = server.host
+			opts.port = server.port
+			opts.protocol = !server.protocol
 				? opts.defaultProtocol
-				: stripProtocolColon(
-						opts.servers[client._reconnectCount].protocol,
-					)
+				: stripProtocolColon(server.protocol)
+			opts.path = server.path ?? defaultPath
+			dropUnusedPath(opts)
 			opts.hostname = opts.host
 
 			client._reconnectCount++
