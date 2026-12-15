@@ -11,7 +11,8 @@ const TEST_TIMEOUT = 3000
 // larger than the socket buffer, so the write waits for `drain`
 const BIG_PAYLOAD = Buffer.alloc(4 * 1024 * 1024)
 
-async function connectedClient(t: TestContext) {
+// a client that is still connecting, so publishes go to the offline queue
+async function connectingClient(t: TestContext) {
 	const server = new MqttServer((peer) => {
 		peer.on('connect', () =>
 			peer.connack({ returnCode: 0, sessionPresent: false }),
@@ -30,6 +31,11 @@ async function connectedClient(t: TestContext) {
 		for (const socket of server.connectionList) socket.destroy()
 		await new Promise<void>((resolve) => server.close(() => resolve()))
 	})
+	return client
+}
+
+async function connectedClient(t: TestContext) {
+	const client = await connectingClient(t)
 	await new Promise<void>((resolve) =>
 		client.once('connect', () => resolve()),
 	)
@@ -114,5 +120,47 @@ it(
 		assert.equal(calls, 0, 'a QoS 1 publish waits for its PUBACK')
 		assert.isDefined(messageId)
 		assert.property(client.outgoing, String(messageId))
+	},
+)
+
+it(
+	'keeps the rest of the offline queue in order when the stream closes mid-flush',
+	{ timeout: TEST_TIMEOUT },
+	async (t) => {
+		const client = await connectingClient(t)
+		const errors: (Error | undefined)[] = []
+		for (const topic of ['first', 'second', 'third']) {
+			client.publish(topic, 'hello', { qos: 0 }, (err) =>
+				errors.push(err),
+			)
+		}
+		client.once('packetsend', () => client.stream.destroy())
+		await once(client, 'close')
+		await immediate()
+		assert.equal(errors.length, 1, 'only the first entry was sent')
+		assert.equal(errors[0]?.message, 'Connection closed')
+		assert.deepEqual(
+			client.queue.map(({ packet }) => (packet as IPublishPacket).topic),
+			['second', 'third'],
+		)
+	},
+)
+
+it(
+	'flushes a long offline queue without overflowing the stack',
+	{ timeout: 20000 },
+	async (t) => {
+		const client = await connectingClient(t)
+		const count = 50000
+		let sent = 0
+		const flushed = new Promise<void>((resolve, reject) => {
+			for (let i = 0; i < count; i++) {
+				client.publish('test/topic', 'hello', { qos: 0 }, (err) => {
+					if (err) reject(err)
+					else if (++sent === count) resolve()
+				})
+			}
+		})
+		await flushed
 	},
 )

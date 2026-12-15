@@ -914,7 +914,25 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.on('connect', () => {
 			const { queue } = this
 
+			// a callback that runs synchronously sets `pending` and lets the
+			// loop below send the next entry, so a long queue can't overflow the stack
+			let delivering = false
+			let pending = false
 			const deliver = () => {
+				pending = true
+				if (delivering) return
+				delivering = true
+				try {
+					while (pending) {
+						pending = false
+						deliverNext()
+					}
+				} finally {
+					delivering = false
+				}
+			}
+
+			const deliverNext = () => {
 				const entry = queue.shift()
 				this.log('deliver :: entry %o', entry)
 				let packet = null
@@ -937,6 +955,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						if (entry.cb) {
 							entry.cb(err)
 						}
+						// the connection dropped: the next `connect` flushes the rest
+						if (!this.connected) return
 						deliver()
 					})
 				} else {
