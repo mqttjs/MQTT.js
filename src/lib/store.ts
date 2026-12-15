@@ -70,6 +70,13 @@ export default class Store implements IStore {
 	}
 
 	/**
+	 * true once close() has dropped the packets of a clean store
+	 */
+	get closed() {
+		return this._inflights === null
+	}
+
+	/**
 	 * Adds a packet to the store, a packet is
 	 * anything that has a messageId property.
 	 *
