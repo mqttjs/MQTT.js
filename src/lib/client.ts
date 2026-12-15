@@ -1367,26 +1367,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
-		// Validate separately from transport writes: encoder rejection is permanent,
-		// while a network failure or backpressure must still allow reconnection.
-		let encodingError: Error | undefined
-		mqttPacket.writeToStream(
-			connectPacket,
-			{
-				write: () => true,
-				destroy: (err: Error) => {
-					encodingError = err
-				},
-			} as any,
-			this.options,
-		)
-		if (encodingError) {
+		// an encoder refusal is permanent: a retry would send the same CONNECT
+		try {
+			mqttPacket.generate(connectPacket, this.options)
+		} catch (err) {
+			this.log('connect :: refused, %s', err.message)
 			this.reconnectSuppressed = true
-			this.stream.destroy(encodingError)
-		} else {
-			// avoid message queue
-			this._writePacket(connectPacket)
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() => this.emit('error', err))
+			return this
 		}
+
+		// avoid message queue
+		this._writePacket(connectPacket)
 
 		parser.on('error', (err) => {
 			parseFailed = true
