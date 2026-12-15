@@ -1,5 +1,13 @@
 # Changelog
 
+# [5.18.0](https://github.com/mqttjs/MQTT.js/compare/v5.17.0...v5.18.0) (2026-12-15)
+
+### Bug Fixes
+
+* keep a refused QoS 1 message away from handleMessage (GHSA-6449-rfpg-vr59) ([#2151](https://github.com/mqttjs/MQTT.js/issues/2151)) ([3859421](https://github.com/mqttjs/MQTT.js/commit/38594210b8a1fe5ecce577c2943ef40f66032c4e))
+* refuse a CONNACK that repeats a property or has one cut short (GHSA-8x5f-r7g6-h43w) ([#2150](https://github.com/mqttjs/MQTT.js/issues/2150)) ([b94e3e1](https://github.com/mqttjs/MQTT.js/commit/b94e3e119359786a5c8b4d3b2b615c5d80013c88))
+* refuse CONNECT, PUBLISH and SUBSCRIBE fields over 65535 bytes before writing them (GHSA-pvrg-p9m2-7qv5) ([#2149](https://github.com/mqttjs/MQTT.js/issues/2149)) ([edbf1b2](https://github.com/mqttjs/MQTT.js/commit/edbf1b2ce136c9f0f1b6d8c192cd4f0123ec04b0)), closes [mqttjs/MQTT.js#2124](https://github.com/mqttjs/MQTT.js/issues/2124) [mqttjs/MQTT.js#1927](https://github.com/mqttjs/MQTT.js/issues/1927) [mqttjs/MQTT.js#2119](https://github.com/mqttjs/MQTT.js/issues/2119)
+
 # [5.17.0](https://github.com/mqttjs/MQTT.js/compare/v5.16.1...v5.17.0) (2026-11-30)
 
 ### Bug Fixes
