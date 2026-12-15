@@ -8,6 +8,8 @@ import type { IPublishPacket } from '../../src'
 import { MqttServer } from './server'
 
 const TEST_TIMEOUT = 3000
+// larger than the socket buffer, so the write waits for `drain`
+const BIG_PAYLOAD = Buffer.alloc(4 * 1024 * 1024)
 
 async function connectedClient(t: TestContext) {
 	const server = new MqttServer((peer) => {
@@ -63,11 +65,8 @@ for (const when of [
 			)
 			let calls = 0
 			let error: Error | undefined
-			// larger than the socket buffer, so the write waits for `drain`
 			const payload =
-				when === 'while waiting for drain'
-					? Buffer.alloc(4 * 1024 * 1024)
-					: 'hello'
+				when === 'while waiting for drain' ? BIG_PAYLOAD : 'hello'
 			client.publish('test/topic', payload, { qos: 0 }, (err) => {
 				calls++
 				error = err
@@ -96,16 +95,9 @@ it(
 		const client = await connectedClient(t)
 		const closeListenersBefore = client.stream.listenerCount('close')
 		const drainListenersBefore = client.stream.listenerCount('drain')
-		let waited = false
-		const sent = new Promise<void>((resolve, reject) => {
-			client.publish(
-				'test/topic',
-				Buffer.alloc(4 * 1024 * 1024),
-				{ qos: 0 },
-				(err) => (err ? reject(err) : resolve()),
-			)
-			waited = client.stream.listenerCount('drain') > drainListenersBefore
-		})
+		const sent = client.publishAsync('test/topic', BIG_PAYLOAD, { qos: 0 })
+		const waited =
+			client.stream.listenerCount('drain') > drainListenersBefore
 		await sent
 		assert.isTrue(waited, 'the write must wait for drain')
 		// the drain path must drop the `close` listener it added
