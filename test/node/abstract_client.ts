@@ -5063,12 +5063,16 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
-		// resolves with the topics of the next SUBSCRIBE the server receives
-		const nextSubscribedTopics = () =>
+		// MQTT 5 resubscribes with one SUBSCRIBE per topic, so collect `count` topics
+		const nextSubscribedTopics = (count: number) =>
 			new Promise<string[]>((resolve) => {
 				server.once('client', (serverClient) => {
-					serverClient.once('subscribe', (packet) => {
-						resolve(packet.subscriptions.map((sub) => sub.topic))
+					const topics: string[] = []
+					serverClient.on('subscribe', (packet) => {
+						topics.push(
+							...packet.subscriptions.map((sub) => sub.topic),
+						)
+						if (topics.length >= count) resolve(topics)
 					})
 				})
 			})
@@ -5094,12 +5098,11 @@ export default function abstractTest(server, config, ports) {
 								client.options.resubscribe = true
 								await client.subscribeAsync(topics)
 							}
-							const nextSubscribe = nextSubscribedTopics()
-							client.stream.end()
-							assert.deepEqual(
-								await nextSubscribe,
-								version === 5 ? [reservedTopic] : topics,
+							const nextSubscribe = nextSubscribedTopics(
+								topics.length,
 							)
+							client.stream.end()
+							assert.deepEqual(await nextSubscribe, topics)
 						} finally {
 							await client.endAsync()
 						}
@@ -5116,7 +5119,7 @@ export default function abstractTest(server, config, ports) {
 						await once(client, 'connect')
 						await client.subscribeAsync([reservedTopic, 'hello'])
 						await client.unsubscribeAsync(reservedTopic)
-						const nextSubscribe = nextSubscribedTopics()
+						const nextSubscribe = nextSubscribedTopics(1)
 						client.stream.end()
 						assert.deepEqual(await nextSubscribe, ['hello'])
 					} finally {
