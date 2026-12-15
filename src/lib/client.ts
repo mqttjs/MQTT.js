@@ -2214,8 +2214,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
-		// With no stream (manualConnect before connect()), nothing can empty
-		// outgoing, so do not wait for it
+		// with no stream (manualConnect before connect()) nothing can empty outgoing
 		if (!force && this.stream && Object.keys(this.outgoing).length > 0) {
 			// wait 10ms, just to be sure we received all of it
 			this.log(
@@ -2467,12 +2466,28 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _cleanUp(forced: boolean, done?: DoneCallback, opts = {}) {
 		if (!this.stream) {
 			// manualConnect before connect(): nothing was sent, so fail what is queued
-			this.log('_cleanUp :: no stream, flushing outgoing')
+			this.log(
+				'_cleanUp :: (%s) :: no stream, failing queued packets',
+				this.options.clientId,
+			)
 			this._flush()
-			this._destroyKeepaliveManager()
+			for (const { packet, cb } of this.queue.splice(0)) {
+				if (packet.cmd === 'subscribe') {
+					// a failed subscribe must not come back on resubscribe
+					const topics = this.messageIdToTopic[packet.messageId] ?? []
+					for (const topic of topics) {
+						delete this._resubscribeTopics[topic]
+					}
+					delete this.messageIdToTopic[packet.messageId]
+				}
+				if (cb) {
+					cb(new Error('Connection closed'))
+				}
+			}
 			done?.()
 			return
 		}
+
 		// read before `destroy()`, which may emit 'close' and call `done` itself
 		const streamClosed = this._closedStreams.has(this.stream)
 

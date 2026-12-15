@@ -994,14 +994,13 @@ describe('MqttClient', () => {
 						resolve(err),
 					)
 				})
-				const ended = new Promise<void>((resolve, reject) => {
-					client.end(true, (err) => (err ? reject(err) : resolve()))
-				})
 
-				const err = await published
+				const [err] = await Promise.all([
+					published,
+					client.endAsync(true),
+				])
 				assert.instanceOf(err, Error)
 				assert.equal(err.message, 'Connection closed')
-				await ended
 			},
 		)
 
@@ -1048,9 +1047,7 @@ describe('MqttClient', () => {
 				})
 
 				client.publish('hello', 'world', { qos: 1 }, () => {})
-				await new Promise<void>((resolve, reject) => {
-					client.end((err) => (err ? reject(err) : resolve()))
-				})
+				await client.endAsync()
 				assert.lengthOf(client.queue, 0, 'nothing should be queued')
 
 				const received: string[] = []
@@ -1064,11 +1061,60 @@ describe('MqttClient', () => {
 					client.once('connect', () => resolve())
 					client.connect()
 				})
-				await new Promise<void>((resolve, reject) => {
-					client.end((err) => (err ? reject(err) : resolve()))
-				})
+				await client.endAsync()
 
 				// the only DISCONNECT is the one of the second end()
+				assert.deepEqual(received, ['disconnect'])
+			},
+		)
+
+		it(
+			'should fail a QoS 0 publish and a subscribe queued before connect() on end() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 0 }, (err) =>
+						resolve(err),
+					)
+				})
+				const subscribed = new Promise<Error | null>((resolve) => {
+					client.subscribe('topic', (err) => resolve(err))
+				})
+
+				const [pubErr, subErr] = await Promise.all([
+					published,
+					subscribed,
+					client.endAsync(),
+				])
+				assert.equal(pubErr?.message, 'Connection closed')
+				assert.equal(subErr?.message, 'Connection closed')
+				assert.lengthOf(client.queue, 0, 'nothing should be queued')
+
+				// neither the failed publish nor the failed subscribe is sent,
+				// and the subscribe is not resubscribed either
+				const received: string[] = []
+				server.once('client', (serverClient) => {
+					serverClient.on('publish', () => received.push('publish'))
+					serverClient.on('subscribe', () =>
+						received.push('subscribe'),
+					)
+					serverClient.on('disconnect', () =>
+						received.push('disconnect'),
+					)
+				})
+				await new Promise<void>((resolve) => {
+					client.once('connect', () => resolve())
+					client.connect()
+				})
+				await client.endAsync()
+
 				assert.deepEqual(received, ['disconnect'])
 			},
 		)
