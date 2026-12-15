@@ -97,6 +97,31 @@ async function fixture(
 }
 
 describe('subscriptions queued while offline', () => {
+	it(
+		'fails a queued subscription when no reconnect will follow',
+		{ timeout: 5000 },
+		async (t) => {
+			const server = net.createServer((socket) => socket.destroy())
+			server.listen(0, '127.0.0.1')
+			await once(server, 'listening')
+			const client = new MqttClient(
+				() =>
+					net.connect(
+						(server.address() as AddressInfo).port,
+						'127.0.0.1',
+					),
+				{ reconnectPeriod: 0 },
+			)
+			client.on('error', () => {})
+			t.after(async () => {
+				await client.endAsync(true)
+				await new Promise<void>((resolve) =>
+					server.close(() => resolve()),
+				)
+			})
+			await rejects(client.subscribeAsync('queued'), /Connection closed/)
+		},
+	)
 	for (const version of [4, 5] as const) {
 		for (const resubscribe of [false, true]) {
 			for (const failReconnect of [false, true]) {
