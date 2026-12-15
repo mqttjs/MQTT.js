@@ -4800,7 +4800,7 @@ describe('MQTT 5.0', () => {
 		)
 	})
 
-	// The tests below cover GHSA-h8jm-hm87-fqw3.
+	// The receiveMaximum and inbound QoS 2 tests below cover GHSA-h8jm-hm87-fqw3.
 	const qos2Publish = (messageId: number) => ({
 		messageId,
 		topic: 'test',
