@@ -24,7 +24,7 @@ const connackPropertyError = (properties: IConnackPacket['properties']) => {
 			PROTOCOL_ERROR,
 		)
 	}
-	// 4.13: mqtt-packet returns -1 for a Two or Four Byte Integer cut short
+	// 4.13: mqtt-packet returns -1 for a Two Byte Integer cut short
 	// at the end of its buffer; other cuts are left to an mqtt-packet fix
 	const cutShort = entries.find(
 		([, value]) => typeof value === 'number' && value < 0,
