@@ -4,6 +4,40 @@ import TopicAliasSend from '../topic-alias-send'
 import { ErrorWithReasonCode, type PacketPump } from '../shared'
 import type MqttClient from '../client'
 
+/** MQTT 5 reason code 0x81 */
+const MALFORMED_PACKET = 129
+/** MQTT 5 reason code 0x82 */
+const PROTOCOL_ERROR = 130
+
+/** The error a CONNACK's properties must be refused with, if any. */
+const connackPropertyError = (properties: IConnackPacket['properties']) => {
+	const entries = Object.entries(properties ?? {})
+	// 3.2.2.3: a repeated property other than User Property is a Protocol
+	// Error. mqtt-packet keeps only the last value of a repeat whose first
+	// value is falsy, so that one passes this check.
+	const repeated = entries.find(
+		([name, value]) => name !== 'userProperties' && Array.isArray(value),
+	)?.[0]
+	if (repeated) {
+		return new ErrorWithReasonCode(
+			`Protocol error: CONNACK property ${repeated} included more than once`,
+			PROTOCOL_ERROR,
+		)
+	}
+	// 4.13: mqtt-packet returns -1 for a Two Byte Integer cut short
+	// at the end of its buffer; other cuts are left to an mqtt-packet fix
+	const cutShort = entries.find(
+		([, value]) => typeof value === 'number' && value < 0,
+	)?.[0]
+	if (cutShort) {
+		return new ErrorWithReasonCode(
+			`Malformed Packet: CONNACK property ${cutShort} cut short`,
+			MALFORMED_PACKET,
+		)
+	}
+	return undefined
+}
+
 // The pump callback is not among the arguments on purpose: `handlers/index.ts`
 // calls it once this handler returns, in a `finally`, so every path here is
 // covered including the ones that emit and throw.
@@ -28,7 +62,7 @@ const handleConnack = (
 	if (client['connackReceived']) {
 		const err = new ErrorWithReasonCode(
 			'Protocol error: duplicate CONNACK on the same network connection',
-			130,
+			PROTOCOL_ERROR,
 		)
 		// Drop the rest of the chunk, then tear down, then emit. The order is
 		// load-bearing on every step:
@@ -62,6 +96,24 @@ const handleConnack = (
 
 	clearTimeout(client['connackTimer'])
 	delete client['topicAliasSend']
+
+	const propertyError = connackPropertyError(packet.properties)
+	if (propertyError) {
+		client.log(
+			'_handleConnack :: %s, reason code %d',
+			propertyError.message,
+			rc,
+		)
+		// same order as the duplicate CONNACK above
+		pump?.discardParsedPackets()
+		// a refusal keeps its `reconnectOnConnackError` gate, as below
+		if (rc > 0 && !options.reconnectOnConnackError) {
+			client['reconnectSuppressed'] = true
+		}
+		client['_cleanUp'](true)
+		client.emit('error', propertyError)
+		return
+	}
 
 	// Kept for the whole CONNACK, accepted or not: a refusal is where
 	// `reasonString` and `serverReference` show up, and they are the only
