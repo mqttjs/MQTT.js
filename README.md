@@ -385,7 +385,9 @@ is ignored.
 
 You can also specify a `servers` options with content: `[{ host:
 'localhost', port: 1883 }, ... ]`, in that case that array is iterated
-at every connect.
+at every connect. Each entry can also set `protocol` and its own `path`
+(used by `ws`, `wss`, `wx`, `wxs` and unix sockets); an entry without a `path`
+uses the one from the URL or options.
 
 For all MQTT-related options, see the [Client](#client)
 constructor.
