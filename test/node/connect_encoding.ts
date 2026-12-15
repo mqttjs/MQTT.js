@@ -9,7 +9,7 @@ import { MqttServer } from './server'
 async function fixture(
 	t: TestContext,
 	options: IClientOptions,
-	{ dropFirstConnect = false } = {},
+	{ dropFirstConnect = false, returnCode = 0 } = {},
 ) {
 	let attempts = 0
 	let serverConnects = 0
@@ -18,7 +18,7 @@ async function fixture(
 		peer.on('connect', () => {
 			serverConnects++
 			if (dropFirstConnect && serverConnects === 1) peer.stream.destroy()
-			else peer.connack({ returnCode: 0, sessionPresent: false })
+			else peer.connack({ returnCode, sessionPresent: false })
 		})
 	})
 	server.listen(0, '127.0.0.1')
@@ -117,5 +117,54 @@ it(
 		await clock.tickAsync(10)
 		await connected
 		assert.equal(attempts(), 2)
+	},
+)
+
+it(
+	'stops retrying when a CONNECT from the reconnect timer is refused',
+	{ timeout: 3000 },
+	async (t) => {
+		const { client, clock, attempts } = await fixture(
+			t,
+			{},
+			{ dropFirstConnect: true },
+		)
+		const errored = once(client, 'error')
+		const dropped = new Promise<void>((resolve) => {
+			client.once('close', () => resolve())
+		})
+		client.connect()
+		await dropped
+		client.options.keepalive = -1
+		await clock.tickAsync(10)
+		const [error] = await errored
+		assert.equal(error.message, 'Invalid keepalive')
+		await clock.tickAsync(100)
+		assert.equal(attempts(), 2)
+		assert.isFalse(client.reconnecting)
+	},
+)
+
+it(
+	'ends the reconnecting state when a reconnect gets a refused CONNACK',
+	{ timeout: 3000 },
+	async (t) => {
+		const { client, clock, attempts } = await fixture(
+			t,
+			{},
+			{ dropFirstConnect: true, returnCode: 5 },
+		)
+		const errored = once(client, 'error')
+		const dropped = new Promise<void>((resolve) => {
+			client.once('close', () => resolve())
+		})
+		client.connect()
+		await dropped
+		await clock.tickAsync(10)
+		const [error] = await errored
+		assert.equal(error.message, 'Connection refused: Not authorized')
+		await clock.tickAsync(100)
+		assert.equal(attempts(), 2)
+		assert.isFalse(client.reconnecting)
 	},
 )

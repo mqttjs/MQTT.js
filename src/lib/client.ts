@@ -1373,6 +1373,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		} catch (err) {
 			this.log('connect :: refused, %s', err.message)
 			this.reconnectSuppressed = true
+			this.reconnecting = false
 			this._cleanUp(true)
 			// deferred: the first connect() runs inside the constructor
 			nextTick(() => this.emit('error', err))
