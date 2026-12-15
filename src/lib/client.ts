@@ -2214,7 +2214,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
-		if (!force && Object.keys(this.outgoing).length > 0) {
+		// end() is final: what is queued offline must not go out on a later
+		// connect(). A live connection is still draining it, so leave it be.
+		if (!this.connected) {
+			this._flushQueue()
+		}
+
+		// with no stream (manualConnect before connect()) nothing can empty outgoing
+		if (!force && this.stream && Object.keys(this.outgoing).length > 0) {
 			// wait 10ms, just to be sure we received all of it
 			this.log(
 				'end :: (%s) :: calling finish in 10ms once outgoing is empty',
@@ -2347,13 +2354,53 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (this.outgoing) {
 			this.log('_flush: queue exists? %b', !!this.outgoing)
 			Object.keys(this.outgoing).forEach((messageId) => {
-				if (typeof this.outgoing[messageId].cb === 'function') {
-					this.outgoing[messageId].cb(new Error('Connection closed'))
+				const entry = this.outgoing[messageId]
+				if (typeof entry.cb === 'function') {
+					entry.cb(new Error('Connection closed'))
 					// This is suspicious.  Why do we only delete this if we have a callback?
 					// If this is by-design, then adding no as callback would cause this to get deleted unintentionally.
 					delete this.outgoing[messageId]
+					if (!entry.volatile) {
+						// failed above: a persistent store must not resend it, nor keep its id
+						const id = Number(messageId)
+						this.outgoingStore.del({ messageId: id }, () => {
+							this.messageIdProvider.deallocate(id)
+						})
+					}
 				}
 			})
+		}
+	}
+
+	/**
+	 * Fail every packet still waiting in the offline queue
+	 */
+	private _flushQueue() {
+		for (const { packet, cb } of this.queue.splice(0)) {
+			// a SUBSCRIBE or UNSUBSCRIBE keeps its callback in outgoing
+			let pending: PacketCallback | undefined
+			if (packet.cmd === 'subscribe' || packet.cmd === 'unsubscribe') {
+				const { messageId } = packet
+				pending = this.outgoing[messageId]?.cb
+				delete this.outgoing[messageId]
+				// the other ids in the queue are the broker's (acks) or still in outgoing (pubrel)
+				this.messageIdProvider.deallocate(messageId)
+				if (packet.cmd === 'subscribe') {
+					// a failed subscribe must not come back on resubscribe
+					const topics = this.messageIdToTopic[messageId] ?? []
+					for (const topic of topics) {
+						delete this._resubscribeTopics[topic]
+					}
+					delete this.messageIdToTopic[messageId]
+				}
+			}
+			const err = new Error('Connection closed')
+			if (pending) {
+				pending(err)
+			}
+			if (cb) {
+				cb(err)
+			}
 		}
 	}
 
@@ -2463,6 +2510,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @api private
 	 */
 	private _cleanUp(forced: boolean, done?: DoneCallback, opts = {}) {
+		if (!this.stream) {
+			// manualConnect before connect(): nothing was sent, so fail what is queued
+			this.log(
+				'_cleanUp :: (%s) :: no stream, flushing outgoing',
+				this.options.clientId,
+			)
+			this._flush()
+			done?.()
+			return
+		}
+
 		// read before `destroy()`, which may emit 'close' and call `done` itself
 		const streamClosed = this._closedStreams.has(this.stream)
 

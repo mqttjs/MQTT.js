@@ -15,7 +15,7 @@ import getPorts from './helpers/port_list'
 import serverBuilder from './server_helpers_for_client_tests'
 import { MqttServer } from './server'
 import abstractClientTests from './abstract_client'
-import mqtt, { MQTTJS_VERSION, UniqueMessageIdProvider } from '../../src'
+import mqtt, { MQTTJS_VERSION, Store, UniqueMessageIdProvider } from '../../src'
 
 const debug = _debug('mqttjs:client-test')
 
@@ -929,6 +929,344 @@ describe('MqttClient', () => {
 					client.disconnecting,
 					'disconnecting should be false after end',
 				)
+			},
+		)
+
+		it(
+			'should resolve endAsync() before connect() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				await client.endAsync()
+
+				assert.isTrue(
+					client.disconnected,
+					'client should be disconnected',
+				)
+				assert.isFalse(
+					client.disconnecting,
+					'disconnecting should be false after end',
+				)
+			},
+		)
+
+		it(
+			'should call the callback of end(true) before connect() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				await new Promise<void>((resolve, reject) => {
+					client.end(true, (err) => (err ? reject(err) : resolve()))
+				})
+
+				assert.isTrue(
+					client.disconnected,
+					'client should be disconnected',
+				)
+			},
+		)
+
+		it(
+			'should call the callback of a QoS 1 publish queued before connect() on end(true) when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 1 }, (err) =>
+						resolve(err),
+					)
+				})
+
+				const [err] = await Promise.all([
+					published,
+					client.endAsync(true),
+				])
+				assert.instanceOf(err, Error)
+				assert.equal(err.message, 'Connection closed')
+			},
+		)
+
+		it(
+			'should call the callback of end() before connect() with a QoS 1 publish queued when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 1 }, (err) =>
+						resolve(err),
+					)
+				})
+
+				await new Promise<void>((resolve, reject) => {
+					client.end((err) => (err ? reject(err) : resolve()))
+				})
+
+				const err = await published
+				assert.instanceOf(err, Error)
+				assert.equal(err.message, 'Connection closed')
+				assert.isTrue(
+					client.disconnected,
+					'client should be disconnected',
+				)
+			},
+		)
+
+		it(
+			'should not send a DISCONNECT queued by end() before connect() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				client.publish('hello', 'world', { qos: 1 }, () => {})
+				await client.endAsync()
+				assert.lengthOf(client.queue, 0, 'nothing should be queued')
+
+				const received: string[] = []
+				server.once('client', (serverClient) => {
+					serverClient.on('publish', () => received.push('publish'))
+					serverClient.on('disconnect', () =>
+						received.push('disconnect'),
+					)
+				})
+				await new Promise<void>((resolve) => {
+					client.once('connect', () => resolve())
+					client.connect()
+				})
+				await client.endAsync()
+
+				// the only DISCONNECT is the one of the second end()
+				assert.deepEqual(received, ['disconnect'])
+			},
+		)
+
+		it(
+			'should fail a QoS 0 publish and a subscribe queued before connect() on end() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 0 }, (err) =>
+						resolve(err),
+					)
+				})
+				const subscribed = new Promise<Error | null>((resolve) => {
+					client.subscribe(['topic', 'topic2'], (err) => resolve(err))
+				})
+
+				const [pubErr, subErr] = await Promise.all([
+					published,
+					subscribed,
+					client.endAsync(),
+				])
+				assert.equal(pubErr?.message, 'Connection closed')
+				assert.equal(subErr?.message, 'Connection closed')
+				assert.lengthOf(client.queue, 0, 'nothing should be queued')
+				// _resubscribe() skips the first connection, so check the map
+				assert.isEmpty(
+					Object.keys(client['_resubscribeTopics']),
+					'the failed subscribe should not be resubscribed',
+				)
+				assert.isEmpty(client.messageIdToTopic)
+
+				// neither the failed publish nor the failed subscribe is sent
+				const received: string[] = []
+				server.once('client', (serverClient) => {
+					serverClient.on('publish', () => received.push('publish'))
+					serverClient.on('subscribe', () =>
+						received.push('subscribe'),
+					)
+					serverClient.on('disconnect', () =>
+						received.push('disconnect'),
+					)
+				})
+				await new Promise<void>((resolve) => {
+					client.once('connect', () => resolve())
+					client.connect()
+				})
+				await client.endAsync()
+
+				assert.deepEqual(received, ['disconnect'])
+			},
+		)
+
+		it(
+			'should not fail what a live connection is still delivering on an end() from the connect handler when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const serverClosed = new Promise<void>((resolve) => {
+					server.once('client', (serverClient) => {
+						serverClient.on('close', () => resolve())
+					})
+				})
+				// big enough that delivering the queue spans several ticks
+				const payload = Buffer.alloc(200 * 1024)
+				const errors: (Error | undefined)[] = []
+				for (let i = 0; i < 20; i++) {
+					client.publish('hello', payload, (err) => errors.push(err))
+				}
+				const ended = new Promise<void>((resolve) => {
+					client.once('connect', () => client.end(() => resolve()))
+				})
+				client.connect()
+				await ended
+				await serverClosed
+
+				assert.isNotEmpty(errors, 'some publishes should be delivered')
+				assert.deepEqual(errors, Array(errors.length).fill(undefined))
+			},
+		)
+
+		it(
+			'should drop a QoS 1 publish failed by end() before connect() from a persistent store and free its id when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				const outgoingStore = new Store({ clean: false })
+				const messageIdProvider = new UniqueMessageIdProvider()
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+					outgoingStore,
+					messageIdProvider,
+				})
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 1 }, (err) =>
+						resolve(err),
+					)
+				})
+				const messageId = client.getLastMessageId()
+
+				const [err] = await Promise.all([published, client.endAsync()])
+				assert.equal(err?.message, 'Connection closed')
+
+				const storeErr = await new Promise<Error | null>((resolve) => {
+					outgoingStore.get({ messageId }, (e) => resolve(e))
+				})
+				assert.equal(storeErr?.message, 'missing packet')
+				assert.isTrue(
+					messageIdProvider.register(messageId),
+					'the message id should be free',
+				)
+			},
+		)
+
+		it(
+			'should fail a QoS 0 publish and a subscribe queued while offline on end() when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+					// stay offline after the server drops the connection
+					reconnectPeriod: 60000,
+				})
+
+				const firstClient = new Promise<Connection>((resolve) => {
+					server.once('client', resolve)
+				})
+				await new Promise<void>((resolve) => {
+					client.once('connect', () => resolve())
+					client.connect()
+				})
+				const offline = new Promise<void>((resolve) => {
+					client.once('offline', () => resolve())
+				})
+				;(await firstClient).destroy()
+				await offline
+
+				const published = new Promise<Error | undefined>((resolve) => {
+					client.publish('hello', 'world', { qos: 0 }, (err) =>
+						resolve(err),
+					)
+				})
+				const subscribed = new Promise<Error | null>((resolve) => {
+					client.subscribe(['topic', 'topic2'], (err) => resolve(err))
+				})
+
+				const [pubErr, subErr] = await Promise.all([
+					published,
+					subscribed,
+					client.endAsync(),
+				])
+				assert.equal(pubErr?.message, 'Connection closed')
+				assert.equal(subErr?.message, 'Connection closed')
+				assert.lengthOf(client.queue, 0, 'nothing should be queued')
+				assert.isEmpty(
+					Object.keys(client['_resubscribeTopics']),
+					'the failed subscribe should not be resubscribed',
+				)
+
+				const received: string[] = []
+				const serverClosed = new Promise<void>((resolve) => {
+					server.once('client', (serverClient) => {
+						serverClient.on('publish', () =>
+							received.push('publish'),
+						)
+						serverClient.on('subscribe', () =>
+							received.push('subscribe'),
+						)
+						serverClient.on('disconnect', () =>
+							received.push('disconnect'),
+						)
+						serverClient.on('close', () => resolve())
+					})
+				})
+				// reconnect(): connect() after an end() while reconnecting
+				// leaves the client marked disconnected
+				await new Promise<void>((resolve) => {
+					client.once('connect', () => resolve())
+					client.reconnect()
+				})
+				await client.endAsync()
+				await serverClosed
+
+				assert.deepEqual(received, ['disconnect'])
 			},
 		)
 	})
