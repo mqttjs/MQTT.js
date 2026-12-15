@@ -1125,6 +1125,40 @@ describe('MqttClient', () => {
 		)
 
 		it(
+			'should not fail what a live connection is still delivering on an end() from the connect handler when option manualConnect=true',
+			{
+				timeout: 10000,
+			},
+			async function _test() {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+				})
+
+				const serverClosed = new Promise<void>((resolve) => {
+					server.once('client', (serverClient) => {
+						serverClient.on('close', () => resolve())
+					})
+				})
+				// big enough that delivering the queue spans several ticks
+				const payload = Buffer.alloc(200 * 1024)
+				const errors: (Error | undefined)[] = []
+				for (let i = 0; i < 20; i++) {
+					client.publish('hello', payload, (err) => errors.push(err))
+				}
+				const ended = new Promise<void>((resolve) => {
+					client.once('connect', () => client.end(() => resolve()))
+				})
+				client.connect()
+				await ended
+				await serverClosed
+
+				assert.isNotEmpty(errors, 'some publishes should be delivered')
+				assert.deepEqual(errors, Array(errors.length).fill(undefined))
+			},
+		)
+
+		it(
 			'should drop a QoS 1 publish failed by end() before connect() from a persistent store and free its id when option manualConnect=true',
 			{
 				timeout: 10000,

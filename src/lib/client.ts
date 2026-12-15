@@ -2214,8 +2214,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
-		// end() is final: nothing queued offline may go out on a later connect()
-		this._flushQueue()
+		// end() is final: what is queued offline must not go out on a later
+		// connect(). A live connection is still draining it, so leave it be.
+		if (!this.connected) {
+			this._flushQueue()
+		}
 
 		// with no stream (manualConnect before connect()) nothing can empty outgoing
 		if (!force && this.stream && Object.keys(this.outgoing).length > 0) {
