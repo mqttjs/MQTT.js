@@ -1085,6 +1085,64 @@ describe('MqttClient', () => {
 		)
 
 		it(
+			'QoS 1 publish works after end() and connect() with a clean store passed in options',
+			{
+				timeout: 5000,
+			},
+			async function _test(t) {
+				client = await mqtt.connectAsync({
+					...config,
+					reconnectPeriod: 0,
+					outgoingStore: new mqtt.Store(),
+				})
+				try {
+					await client.endAsync()
+					await new Promise<void>((resolve, reject) => {
+						client.once('connect', () => resolve())
+						client.once('error', reject)
+						client.connect()
+					})
+					await client.publishAsync('t', 'x', { qos: 1 })
+				} finally {
+					await client.endAsync()
+				}
+			},
+		)
+
+		it(
+			'connect() reopens the stores when end() ran during a pending reconnect',
+			{
+				timeout: 5000,
+			},
+			async function _test(t) {
+				client = mqtt.connect({
+					...config,
+					manualConnect: true,
+					reconnectPeriod: 1000,
+				})
+				try {
+					await new Promise<void>((resolve) => {
+						client.once('connect', () => resolve())
+						client.connect()
+					})
+					await new Promise<void>((resolve) => {
+						client.once('offline', () => resolve())
+						client.stream.destroy()
+					})
+					assert.isTrue(client.reconnecting)
+					await client.endAsync()
+					await new Promise<void>((resolve) => {
+						client.once('connect', () => resolve())
+						client.connect()
+					})
+					await client.publishAsync('t', 'x', { qos: 1 })
+				} finally {
+					await client.endAsync()
+				}
+			},
+		)
+
+		it(
 			'publish should throw error',
 			{
 				timeout: 5000,
