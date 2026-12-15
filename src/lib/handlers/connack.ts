@@ -109,6 +109,7 @@ const handleConnack = (
 		// a refusal keeps its `reconnectOnConnackError` gate, as below
 		if (rc > 0 && !options.reconnectOnConnackError) {
 			client['reconnectSuppressed'] = true
+			client.reconnecting = false
 		}
 		client['_cleanUp'](true)
 		client.emit('error', propertyError)
@@ -171,6 +172,8 @@ const handleConnack = (
 		// that already set `reconnectOnConnackError` keep seeing `error`,
 		// `offline`, `close` in that order.
 		client['reconnectSuppressed'] = true
+		// no retry follows, so a refused reconnect attempt ends the reconnecting state
+		if (!options.reconnectOnConnackError) client.reconnecting = false
 		client['_cleanUp'](true)
 		try {
 			client.emit('error', err)
