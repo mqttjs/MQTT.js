@@ -103,6 +103,66 @@ const userPropertySize = (key: string, value: unknown) =>
 		? 5 + Buffer.byteLength(key) + Buffer.byteLength(value)
 		: Infinity
 
+/** Longest MQTT string or binary field: its length is 2 bytes (MQTT 5 1.5.4, 1.5.6) */
+const MAX_FIELD_BYTES = 0xffff
+
+/** True when `value` is a string or binary field longer than `MAX_FIELD_BYTES`. */
+const isOverlong = (value: unknown) => {
+	if (typeof value === 'string') {
+		// a UTF-16 unit is at most 3 UTF-8 bytes: count only when it could overflow
+		return (
+			value.length > MAX_FIELD_BYTES / 3 &&
+			Buffer.byteLength(value) > MAX_FIELD_BYTES
+		)
+	}
+	return ArrayBuffer.isView(value) && value.byteLength > MAX_FIELD_BYTES
+}
+
+/** mqtt-packet writes a user property key or value as its `toString()`. */
+const isOverlongPart = (part: unknown) => isOverlong(String(part))
+
+/**
+ * Name of the first MQTT 5 property that `isOverlong`. Walks the keys without
+ * allocating: it runs on every publish.
+ */
+const overlongProperty = (
+	properties: Record<string, any> | undefined,
+	prefix: string,
+): string | undefined => {
+	for (const name in properties) {
+		const value = properties[name]
+		if (name !== 'userProperties') {
+			// mqtt-packet writes each element of an array value as a property
+			if (
+				Array.isArray(value)
+					? value.some(isOverlong)
+					: isOverlong(value)
+			) {
+				return `${prefix}.${name}`
+			}
+			continue
+		}
+		for (const key in value) {
+			const pairValue = value[key]
+			if (
+				isOverlongPart(key) ||
+				(Array.isArray(pairValue)
+					? pairValue.some(isOverlongPart)
+					: isOverlongPart(pairValue))
+			) {
+				return `${prefix}.userProperties`
+			}
+		}
+	}
+	return undefined
+}
+
+/** The error for a refused packet with a field over `MAX_FIELD_BYTES`. */
+const overlongError = (packet: string, field: string) =>
+	new Error(
+		`${packet} refused: ${field} must not exceed ${MAX_FIELD_BYTES} bytes`,
+	)
+
 /**
  * Bytes `packet` takes on the wire at most, without encoding it. Must never be
  * below the size mqtt-packet encodes: it counts a Topic Alias and the longest
@@ -1287,6 +1347,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._authenticationMethod =
 			connectPacket.properties?.authenticationMethod
 
+		// per attempt: `transformWsUrl` may change the options before a reconnect
+		const overlong = this._overlongConnectField(connectPacket)
+		if (overlong) {
+			this.log('connect :: refused, %s is too long', overlong)
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() =>
+				this.emit('error', overlongError('Connect', overlong)),
+			)
+			return this
+		}
+
 		// avoid message queue
 		this._writePacket(connectPacket)
 
@@ -1635,6 +1707,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		const { properties } = opts
 
+		// before the topics are kept for resubscribe
+		const overlong = this._overlongField(topicsList, properties)
+		if (overlong) {
+			this.log('subscribe :: refused, %s is too long', overlong)
+			setImmediate(callback, overlongError('Subscribe', overlong))
+			return this
+		}
+
 		const subs: ISubscriptionRequest[] = []
 
 		const parseSub = (
@@ -1905,6 +1985,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const invalidTopic = validations.validateTopics(topic)
 		if (invalidTopic !== null) {
 			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			return this
+		}
+
+		// before it is queued for the next connection
+		const overlong = this._overlongField(
+			topic,
+			typeof opts === 'object' ? opts.properties : undefined,
+		)
+		if (overlong) {
+			this.log('unsubscribe :: refused, %s is too long', overlong)
+			setImmediate(callback, overlongError('Unsubscribe', overlong))
 			return this
 		}
 
@@ -2524,9 +2615,58 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
-	/** Checks an outgoing MQTT 5 PUBLISH against the server CONNACK limits. */
+	/** Name of the first CONNECT field that `isOverlong`. */
+	private _overlongConnectField(packet: IConnectPacket): string | undefined {
+		const fields = {
+			clientId: packet.clientId,
+			username: packet.username,
+			password: packet.password,
+			'will.topic': packet.will?.topic,
+			'will.payload': packet.will?.payload,
+		}
+		const name = Object.keys(fields).find((key) => isOverlong(fields[key]))
+		if (name) {
+			return name
+		}
+		// 3.1 and 3.1.1 do not encode properties
+		if (this.options.protocolVersion !== 5) {
+			return undefined
+		}
+		return (
+			overlongProperty(packet.properties, 'properties') ||
+			overlongProperty(packet.will?.properties, 'will.properties')
+		)
+	}
+
+	/** Name of the first topic or MQTT 5 property that `isOverlong`. */
+	private _overlongField(
+		topics: unknown,
+		properties: Record<string, any> | undefined,
+	): string | undefined {
+		if (
+			Array.isArray(topics) ? topics.some(isOverlong) : isOverlong(topics)
+		) {
+			return 'topic'
+		}
+		// 3.1 and 3.1.1 do not encode properties
+		return this.options.protocolVersion === 5
+			? overlongProperty(properties, 'properties')
+			: undefined
+	}
+
+	/**
+	 * Checks an outgoing PUBLISH: field lengths, then for MQTT 5 the server
+	 * CONNACK limits. Runs again when a stored publish is replayed.
+	 */
 	private _checkOutgoingPublish(packet: Packet): Error | undefined {
-		if (this.options.protocolVersion !== 5 || packet.cmd !== 'publish') {
+		if (packet.cmd !== 'publish') {
+			return undefined
+		}
+		const overlong = this._overlongField(packet.topic, packet.properties)
+		if (overlong) {
+			return overlongError('Publish', overlong)
+		}
+		if (this.options.protocolVersion !== 5) {
 			return undefined
 		}
 		// [MQTT-3.3.4-6]
@@ -2599,7 +2739,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/** Fails a refused publish, freeing its message id and store entry. */
 	private _failPublish(packet: IPublishPacket, err: Error, cb: DoneCallback) {
-		this.log('_failPublish :: %s', err.message)
+		this.log(
+			'_failPublish :: messageId %d, topic %s: %s',
+			packet.messageId,
+			packet.topic?.slice(0, 64),
+			err.message,
+		)
 		const { messageId } = packet
 		const entry = packet.qos > 0 ? this.outgoing[messageId] : undefined
 		if (!entry) {
