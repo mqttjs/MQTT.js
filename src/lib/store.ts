@@ -69,9 +69,7 @@ export default class Store implements IStore {
 		this._inflights = new Map()
 	}
 
-	/**
-	 * true once close() has dropped the packets of a clean store
-	 */
+	/** @internal true once close() has dropped the packets of a clean store */
 	get closed() {
 		return this._inflights === null
 	}
