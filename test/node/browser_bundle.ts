@@ -80,5 +80,12 @@ describe('browser bundle', () => {
 			cjsExports,
 			'ESM bundle exports differ from build/index.js: named imports like { connect } break',
 		)
+		// a wrapper around build/ exports the same names, but copies instead of bindings
+		const inputs = Object.keys(metafile.inputs)
+		assert.include(inputs, 'src/index.ts')
+		assert.notOk(
+			inputs.some((input) => input.startsWith('build/')),
+			'ESM bundle pulls in build/: it must be built from src',
+		)
 	})
 })
