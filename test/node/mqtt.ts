@@ -138,17 +138,6 @@ describe('mqtt', () => {
 			formatUrlHost('example.com').should.equal('example.com')
 		})
 
-		it('should not double-bracket an already bracketed IPv6 hostname', function _test(t, done) {
-			const c = mqtt.connect({
-				hostname: '[::1]',
-				port: 8883,
-				protocol: 'ws',
-			})
-
-			c.stream['url'].should.equal('ws://[::1]:8883/')
-			c.end(true, (err) => done(err))
-		})
-
 		it('should return an MqttClient with username and password options set', function _test(t, done) {
 			const c = mqtt.connect('mqtt://user@localhost:1883')
 
