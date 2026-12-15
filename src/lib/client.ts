@@ -1541,15 +1541,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
-		if (this.disconnected && (qos === 1 || qos === 2)) {
-			// end() closed the stores; connect() opens new ones. Only QoS 1/2
-			// need the outgoing store: QoS 0 is queued and sent on connect().
-			const err = new Error('client disconnected')
-			if (callback && callback !== this.noop) {
-				callback(err)
-			} else {
-				this.emit('error', err)
-			}
+		if (
+			(qos === 1 || qos === 2) &&
+			this.outgoingStore instanceof Store &&
+			this.outgoingStore.closed
+		) {
+			// end() emptied a clean store; connect() opens a new one
+			this.log('publish :: outgoingStore closed by end()')
+			this._refuse(callback, 'client disconnected')
 			return this
 		}
 
@@ -2402,13 +2401,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	private _checkDisconnecting(callback?: GenericCallback<any>) {
 		if (this.disconnecting) {
-			if (callback && callback !== this.noop) {
-				callback(new Error('client disconnecting'))
-			} else {
-				this.emit('error', new Error('client disconnecting'))
-			}
+			this._refuse(callback, 'client disconnecting')
 		}
 		return this.disconnecting
+	}
+
+	private _refuse(
+		callback: GenericCallback<any> | undefined,
+		message: string,
+	) {
+		if (callback && callback !== this.noop) {
+			callback(new Error(message))
+		} else {
+			this.emit('error', new Error(message))
+		}
 	}
 
 	/**

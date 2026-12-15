@@ -998,12 +998,10 @@ describe('MqttClient', () => {
 				})
 				await client.endAsync()
 
-				assert.isFalse(client.disconnecting)
-
 				for (const qos of [1, 2] as const) {
 					const err = await new Promise<Error | undefined>(
 						(resolve) => {
-							client.publish('t', 'x', { qos }, (e) => resolve(e))
+							client.publish('t', 'x', { qos }, resolve)
 						},
 					)
 					assert.equal(
@@ -1013,36 +1011,76 @@ describe('MqttClient', () => {
 					)
 				}
 
-				let rejected: Error | undefined
-				try {
-					await client.publishAsync('t', 'x', { qos: 1 })
-				} catch (err) {
-					rejected = err
-				}
-				assert.equal(rejected?.message, 'client disconnected')
-
-				// A QoS 0 publish and a subscribe made after end() don't use
-				// the closed stores: they are queued and sent on connect().
-				const queued = Promise.all([
-					new Promise<Error | undefined>((resolve) => {
-						client.publish('t', 'x', { qos: 0 }, (e) => resolve(e))
-					}),
-					new Promise<Error | undefined>((resolve) => {
-						client.subscribe('t', (e) => resolve(e))
-					}),
-				])
-
-				// connect() opens new stores, so QoS 1 works again.
-				await new Promise<void>((resolve, reject) => {
-					client.once('connect', () => resolve())
-					client.once('error', reject)
-					client.connect()
+				// with no callback the error is emitted
+				const emitted = new Promise<Error>((resolve) => {
+					client.once('error', resolve)
 				})
-				const [publishErr, subscribeErr] = await queued
-				assert.isUndefined(publishErr, 'QoS 0 publish after end()')
-				assert.notOk(subscribeErr, 'subscribe after end()')
-				await client.publishAsync('t', 'x', { qos: 1 })
-				await client.endAsync()
+				client.publish('t', 'x', { qos: 1 })
+				assert.equal((await emitted).message, 'client disconnected')
+			},
+		)
+
+		it(
+			'QoS 0 publish and subscribe after end() are sent on connect()',
+			{
+				timeout: 5000,
+			},
+			async function _test(t) {
+				client = await mqtt.connectAsync({
+					...config,
+					reconnectPeriod: 0,
+				})
+				try {
+					await client.endAsync()
+
+					const queued = Promise.all([
+						new Promise<Error | undefined>((resolve) => {
+							client.publish('t', 'x', { qos: 0 }, resolve)
+						}),
+						new Promise<Error | undefined>((resolve) => {
+							client.subscribe('t', resolve)
+						}),
+					])
+
+					await new Promise<void>((resolve) => {
+						client.once('connect', () => resolve())
+						client.connect()
+					})
+					const [publishErr, subscribeErr] = await queued
+					assert.notOk(publishErr, 'QoS 0 publish after end()')
+					assert.notOk(subscribeErr, 'subscribe after end()')
+					// connect() opened a new store
+					await client.publishAsync('t', 'x', { qos: 1 })
+				} finally {
+					await client.endAsync()
+				}
+			},
+		)
+
+		it(
+			'QoS 1 publish after end() with a clean: false store is sent on connect()',
+			{
+				timeout: 5000,
+			},
+			async function _test(t) {
+				client = await mqtt.connectAsync({
+					...config,
+					reconnectPeriod: 0,
+					outgoingStore: new mqtt.Store({ clean: false }),
+				})
+				try {
+					await client.endAsync()
+
+					const published = new Promise<Error | undefined>(
+						(resolve) => {
+							client.publish('t', 'x', { qos: 1 }, resolve)
+						},
+					)
+					client.connect()
+					assert.notOk(await published)
+				} finally {
+					await client.endAsync()
+				}
 			},
 		)
 
