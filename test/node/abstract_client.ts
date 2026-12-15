@@ -1907,51 +1907,56 @@ export default function abstractTest(server, config, ports) {
 
 		it('should drop a stored publish with a wildcard topic on replay and send the rest', function _test(t, done) {
 			const { check, finish } = guardDone(done)
-			// what a store filled by an older version holds
+			// a store written before publish() refused wildcard topics
 			const outgoingStore = new Store({ clean: false })
+			const stored = ['a/+', 'ok'].map(
+				(topic, i) =>
+					({
+						cmd: 'publish',
+						topic,
+						payload: 'x',
+						qos: 1,
+						dup: false,
+						retain: false,
+						messageId: i + 1,
+					}) as IPublishPacket,
+			)
 			const sent: string[] = []
-			outgoingStore.put(
-				{
-					cmd: 'publish',
-					topic: 'a/+',
-					payload: 'x',
-					qos: 1,
-					messageId: 1,
-				} as any,
-				() => {
-					outgoingStore.put(
-						{
-							cmd: 'publish',
-							topic: 'ok',
-							payload: 'x',
-							qos: 1,
-							messageId: 2,
-						} as any,
-						() => {
-							const client = connect({
-								clean: false,
-								clientId: 'wildcard-replay',
-								outgoingStore,
-							})
-							client.on('packetsend', (packet) => {
-								if (packet.cmd !== 'publish') return
-								sent.push(packet.topic)
-								if (packet.topic !== 'ok') return
-								outgoingStore.get(
-									{ messageId: 1 } as any,
-									(err) => {
-										check(() => {
-											assert.deepEqual(sent, ['ok'])
-											assert.instanceOf(err, Error)
-										})
-										client.end(true, (err2) => finish(err2))
-									},
-								)
+			let pending = stored.length
+			const start = () => {
+				const client = connect({
+					clean: false,
+					clientId: 'wildcard-replay',
+					outgoingStore,
+				})
+				client.on('packetsend', (packet) => {
+					if (packet.cmd !== 'publish') return
+					sent.push(packet.topic)
+					// 'ok' is stored last, so sending it ends the replay
+					if (packet.topic !== 'ok') return
+					outgoingStore.get(
+						{ messageId: 1 } as IPublishPacket,
+						(err) => {
+							client.end(true, (endErr) => {
+								check(() => {
+									assert.deepEqual(sent, ['ok'])
+									assert.instanceOf(
+										err,
+										Error,
+										'still stored',
+									)
+								})
+								finish(endErr)
 							})
 						},
 					)
-				},
-			)
+				})
+			}
+			for (const packet of stored) {
+				outgoingStore.put(packet, () => {
+					if (--pending === 0) start()
+				})
+			}
 		})
 
 		it('should fire a callback (qos 0)', function _test(t, done) {

@@ -2719,7 +2719,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (overlong) {
 			return overlongError('Publish', overlong)
 		}
-		// [MQTT-3.3.2-2]; a broker may close the connection on one
+		// [MQTT-3.3.2-2]: a Topic Name must not contain wildcards
 		const { topic } = packet
 		if (
 			typeof topic === 'string' &&
