@@ -2488,7 +2488,7 @@ describe('MQTT 5.0', () => {
 	)
 
 	// 3.2.2.3: a repeated CONNACK property other than User Property is a
-	// Protocol Error.
+	// Protocol Error. 4.13: a property cut short is a Malformed Packet.
 	const connackWithProperties = (properties: number[], reasonCode = 0) =>
 		Buffer.from([
 			0x20,
@@ -2510,21 +2510,40 @@ describe('MQTT 5.0', () => {
 		value.charCodeAt(0),
 	]
 
-	for (const { name, properties, port } of [
+	for (const { name, properties, port, code, reason } of [
 		{
 			name: 'serverKeepAlive',
 			properties: [0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
 			port: ports.PORTAND353,
+			code: 130,
+			reason: 'serverKeepAlive included more than once',
 		},
 		{
 			// a repeat that does not throw: it only turns off the QoS check
 			name: 'maximumQoS',
 			properties: [0x24, 0x01, 0x24, 0x00],
 			port: ports.PORTAND354,
+			code: 130,
+			reason: 'maximumQoS included more than once',
+		},
+		{
+			// mqtt-packet parses it as -1
+			name: 'serverKeepAlive',
+			properties: [0x13, 0x01],
+			port: ports.PORTAND358,
+			code: 129,
+			reason: 'serverKeepAlive cut short',
+		},
+		{
+			name: 'receiveMaximum',
+			properties: [0x21],
+			port: ports.PORTAND359,
+			code: 129,
+			reason: 'receiveMaximum cut short',
 		},
 	]) {
 		it(
-			`should reject a CONNACK that repeats ${name} as a Protocol Error`,
+			`should reject a CONNACK with ${reason}`,
 			{ timeout: 5000 },
 			function _test(t, done) {
 				const server2 = new MqttServer((serverClient) => {
@@ -2549,9 +2568,7 @@ describe('MQTT 5.0', () => {
 				}
 				client.on('connect', () => {
 					finish(
-						new Error(
-							'a CONNACK with a repeated property connected',
-						),
+						new Error(`a CONNACK with ${name} in error connected`),
 					)
 				})
 				client.on('error', (err: ErrorWithReasonCode) => {
@@ -2559,11 +2576,8 @@ describe('MQTT 5.0', () => {
 				})
 				client.on('close', () => {
 					try {
-						assert.strictEqual(error?.code, 130)
-						assert.include(
-							error.message,
-							`${name} included more than once`,
-						)
+						assert.strictEqual(error?.code, code)
+						assert.include(error.message, reason)
 						assert.isFalse(client.connected)
 					} catch (assertErr) {
 						return finish(assertErr as Error)

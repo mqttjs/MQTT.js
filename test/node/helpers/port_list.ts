@@ -78,6 +78,8 @@ export default function getPorts(i = 0) {
 		PORTAND355: PORT + 355,
 		PORTAND356: PORT + 356,
 		PORTAND357: PORT + 357,
+		PORTAND358: PORT + 358,
+		PORTAND359: PORT + 359,
 		PORTAND400: PORT + 400,
 	}
 

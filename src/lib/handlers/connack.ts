@@ -4,8 +4,39 @@ import TopicAliasSend from '../topic-alias-send'
 import { ErrorWithReasonCode, type PacketPump } from '../shared'
 import type MqttClient from '../client'
 
+/** MQTT 5 reason code 0x81 */
+const MALFORMED_PACKET = 129
 /** MQTT 5 reason code 0x82 */
 const PROTOCOL_ERROR = 130
+
+/** The error a CONNACK's properties must be refused with, if any. */
+const connackPropertyError = (properties: IConnackPacket['properties']) => {
+	const entries = Object.entries(properties ?? {})
+	// 3.2.2.3: a repeated property other than User Property is a Protocol
+	// Error. mqtt-packet keeps only the last value of a repeat whose first
+	// value is falsy, so that one passes this check.
+	const repeated = entries.find(
+		([name, value]) => name !== 'userProperties' && Array.isArray(value),
+	)?.[0]
+	if (repeated) {
+		return new ErrorWithReasonCode(
+			`Protocol error: CONNACK property ${repeated} included more than once`,
+			PROTOCOL_ERROR,
+		)
+	}
+	// 4.13: mqtt-packet returns -1 for an integer cut short by the end of
+	// the packet, and no integer property can be negative on the wire
+	const cutShort = entries.find(
+		([, value]) => typeof value === 'number' && value < 0,
+	)?.[0]
+	if (cutShort) {
+		return new ErrorWithReasonCode(
+			`Malformed Packet: CONNACK property ${cutShort} cut short`,
+			MALFORMED_PACKET,
+		)
+	}
+	return undefined
+}
 
 // The pump callback is not among the arguments on purpose: `handlers/index.ts`
 // calls it once this handler returns, in a `finally`, so every path here is
@@ -66,16 +97,11 @@ const handleConnack = (
 	clearTimeout(client['connackTimer'])
 	delete client['topicAliasSend']
 
-	// 3.2.2.3: a repeated property other than User Property is a Protocol
-	// Error. mqtt-packet keeps only the last value of a repeat whose first
-	// value is falsy, so that one passes this check.
-	const repeated = Object.entries(packet.properties ?? {}).find(
-		([name, value]) => name !== 'userProperties' && Array.isArray(value),
-	)?.[0]
-	if (repeated) {
+	const propertyError = connackPropertyError(packet.properties)
+	if (propertyError) {
 		client.log(
-			'_handleConnack :: property %s repeated, reason code %d',
-			repeated,
+			'_handleConnack :: %s, reason code %d',
+			propertyError.message,
 			rc,
 		)
 		// same order as the duplicate CONNACK above
@@ -85,13 +111,7 @@ const handleConnack = (
 			client['reconnectSuppressed'] = true
 		}
 		client['_cleanUp'](true)
-		client.emit(
-			'error',
-			new ErrorWithReasonCode(
-				`Protocol error: CONNACK property ${repeated} included more than once`,
-				PROTOCOL_ERROR,
-			),
-		)
+		client.emit('error', propertyError)
 		return
 	}
 
