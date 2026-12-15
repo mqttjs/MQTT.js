@@ -1365,6 +1365,7 @@ export default function abstractTest(server, config, ports) {
 				client.subscribe(['valid', ''], (subErr) => {
 					check(() => {
 						assert.instanceOf(subErr, Error)
+						assert.strictEqual(subErr.message, "Invalid topic ''")
 						assert.isFalse(sent, 'a SUBSCRIBE was sent')
 						assert.notProperty(client['_resubscribeTopics'], '')
 					})
@@ -2675,6 +2676,7 @@ export default function abstractTest(server, config, ports) {
 				client.unsubscribe(['valid', ''], (err) => {
 					check(() => {
 						assert.instanceOf(err, Error)
+						assert.strictEqual(err.message, "Invalid topic ''")
 						assert.isFalse(sent, 'an UNSUBSCRIBE was sent')
 					})
 					client.end(true, (endErr) => finish(endErr))
