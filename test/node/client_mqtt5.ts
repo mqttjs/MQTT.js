@@ -1692,9 +1692,10 @@ describe('MQTT 5.0', () => {
 			topic: string | mqtt.ISubscriptionMap,
 			opts?: mqtt.IClientSubscribeOptions,
 		) =>
-			new Promise<Error | null>((resolve) => {
-				client.subscribe(topic, opts, (err) => resolve(err))
-			})
+			client.subscribeAsync(topic, opts).then(
+				() => null,
+				(err: Error) => err,
+			)
 
 		try {
 			const err1 = await subscribeError('$share/group/a', {
@@ -1714,7 +1715,7 @@ describe('MQTT 5.0', () => {
 				'No Local is not allowed on shared subscription $share/group/c',
 			)
 			const err3 = await subscribeError(
-				// @ts-expect-error Exercise the runtime fallback for JavaScript callers.
+				// an undefined map entry falls back to the shared options
 				{ '$share/group/d': undefined },
 				{ qos: 1, nl: true },
 			)

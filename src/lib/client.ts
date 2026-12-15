@@ -1789,23 +1789,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			})
 		}
 
-		// [MQTT-3.8.3-4] No Local on a Shared Subscription is a Protocol Error.
-		if (version === 5) {
-			const sharedNoLocal = subs.find(
-				(sub) => sub.nl && sub.topic.startsWith('$share/'),
-			)
-			if (sharedNoLocal) {
-				setImmediate(
-					callback,
-					new Error(
-						'No Local is not allowed on shared subscription ' +
-							sharedNoLocal.topic,
-					),
-				)
-				return this
-			}
-		}
-
 		if (!subs.length) {
 			callback(null, [])
 			return this
@@ -1821,6 +1804,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			setImmediate(
 				callback,
 				new Error(`Invalid qos for topic ${invalidQos.topic}`),
+			)
+			return this
+		}
+
+		// [MQTT-3.8.3-4] No Local on a Shared Subscription is a Protocol Error.
+		// parseSub sets nl only on MQTT 5, so this needs no version check.
+		const sharedNoLocal = subs.find(
+			(sub) => sub.nl && sub.topic.startsWith('$share/'),
+		)
+		if (sharedNoLocal) {
+			setImmediate(
+				callback,
+				new Error(
+					'No Local is not allowed on shared subscription ' +
+						sharedNoLocal.topic,
+				),
 			)
 			return this
 		}
