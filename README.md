@@ -648,6 +648,10 @@ Publish a message to a topic
   - `cbStorePut` - `function ()`, fired when message is put into `outgoingStore` if QoS is `1` or `2`.
 - `callback` - `function (err, packet)`, fired when the QoS handling completes,
   or at the next tick if QoS 0. An error occurs if client is disconnecting.
+  If `end()` closes the client before a QoS 1 or 2 message is acknowledged,
+  the callback gets `client disconnected before the message was acknowledged`.
+  The message stays in the `outgoingStore` and may still be delivered when the
+  session resumes, so do not publish it again.
 
 <a name="publish-async"></a>
 

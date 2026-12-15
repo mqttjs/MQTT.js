@@ -1613,7 +1613,6 @@ export default function abstractTest(server, config, ports) {
 			client.end(true, done)
 		})
 
-		const connackOk = version === 5 ? { reasonCode: 0 } : { returnCode: 0 }
 		const endWithoutAckCases = [
 			{
 				name: 'when ended before the connack',
@@ -1621,7 +1620,8 @@ export default function abstractTest(server, config, ports) {
 			},
 			{
 				name: 'once the connection closes',
-				onConnect: (serverClient) => serverClient.connack(connackOk),
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
 				onPublish: (serverClient, end) => {
 					end()
 					serverClient.destroy()
@@ -1629,7 +1629,8 @@ export default function abstractTest(server, config, ports) {
 			},
 			{
 				name: 'when ended while offline',
-				onConnect: (serverClient) => serverClient.connack(connackOk),
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
 				onPublish: (serverClient, end, client) => {
 					client.once('offline', end)
 					serverClient.destroy()
@@ -1658,15 +1659,20 @@ export default function abstractTest(server, config, ports) {
 								1,
 								'QoS 1 callback count after shutdown',
 							)
+							assert.equal(
+								client.listenerCount('outgoingEmpty'),
+								0,
+								'end() left its outgoingEmpty listener behind',
+							)
 							assert.propertyVal(
 								publishCallback.firstCall.args[0],
 								'message',
-								'client disconnecting',
+								'client disconnected before the message was acknowledged',
 							)
 							assert.propertyVal(
 								publishAsyncError,
 								'message',
-								'client disconnecting',
+								'client disconnected before the message was acknowledged',
 							)
 							for (const messageId of messageIds) {
 								outgoingStore.get(
@@ -1746,7 +1752,7 @@ export default function abstractTest(server, config, ports) {
 								assert.propertyVal(
 									publishCallback.firstCall.args[0],
 									'message',
-									'client disconnecting',
+									'client disconnected before the message was acknowledged',
 								)
 							})
 							client.once('connect', () => {
