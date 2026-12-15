@@ -617,7 +617,9 @@ export default function abstractTest(server, config, ports) {
 				let publishes = 0
 				// the unique provider is the one whose occupancy `clear()` really wipes
 				const messageIdProvider = new mqtt.UniqueMessageIdProvider()
-				let inflightId: number
+				// held outside the client, so only a wiping `clear()` frees it:
+				// the teardown flushes the publish below and frees its id
+				const heldId = 65535
 				const server2 = serverBuilder(
 					config.protocol,
 					(serverClient) => {
@@ -679,20 +681,19 @@ export default function abstractTest(server, config, ports) {
 							})
 							return
 						}
+						// after the first connack, whose clean session clears the provider
+						messageIdProvider.register(heldId)
 						client.subscribe('dup/connack', { qos: 1 })
 						client.publish('dup/connack', 'payload', { qos: 1 })
-						inflightId = client.getLastMessageId()
 					})
 
 					client.on('error', (err: ErrorWithReasonCode) => {
 						check(() => {
 							assert.strictEqual(err.code, 130)
 							assert.include(err.message, 'duplicate CONNACK')
-							// the id of the still unacked publish must stay occupied:
-							// `register` only succeeds on a vacant id
-							assert.isFalse(
-								messageIdProvider.register(inflightId),
-							)
+							// the provider must not be wiped: `register` only
+							// succeeds on a vacant id
+							assert.isFalse(messageIdProvider.register(heldId))
 						})
 					})
 
