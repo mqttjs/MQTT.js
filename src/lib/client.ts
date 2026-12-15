@@ -2838,7 +2838,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log(
 				'_writePacket :: handle events on `drain` once through callback.',
 			)
-			// a destroyed stream never emits `drain`, and writing to one returns false
+			// writing to a destroyed stream returns false and no `drain` will come: settle on `close`
 			const stream = this.stream
 			const onDrain = () => {
 				stream.removeListener('close', onClose)

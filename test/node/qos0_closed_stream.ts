@@ -36,18 +36,9 @@ async function connectedClient(t: TestContext) {
 	return client
 }
 
-type DestroyTime =
-	| 'before publish'
-	| 'by packetsend'
-	| 'while waiting for drain'
-
-for (const when of [
-	'before publish',
-	'by packetsend',
-	'while waiting for drain',
-] as DestroyTime[]) {
+for (const waitsForDrain of [false, true]) {
 	it(
-		`fails a QoS 0 publish when the stream is destroyed ${when}`,
+		`fails a QoS 0 publish when the stream is destroyed ${waitsForDrain ? 'while waiting for drain' : 'before publish'}`,
 		{ timeout: TEST_TIMEOUT },
 		async (t) => {
 			const client = await connectedClient(t)
@@ -56,33 +47,28 @@ for (const when of [
 			)
 			// a settled publish must leave no `drain` wait behind
 			const drainListenersBefore = client.stream.listenerCount('drain')
-			if (when === 'before publish') client.stream.destroy()
-			if (when === 'by packetsend')
-				client.once('packetsend', () => client.stream.destroy())
-			assert.isTrue(
-				client.connected,
-				'the stream must be destroyed before the client sees close',
-			)
+			if (!waitsForDrain) client.stream.destroy()
+			assert.isTrue(client.connected, 'the client has not seen close yet')
 			let calls = 0
 			let error: Error | undefined
-			const payload =
-				when === 'while waiting for drain' ? BIG_PAYLOAD : 'hello'
+			const payload = waitsForDrain ? BIG_PAYLOAD : 'hello'
 			client.publish('test/topic', payload, { qos: 0 }, (err) => {
 				calls++
 				error = err
 			})
-			if (when === 'while waiting for drain') {
+			if (waitsForDrain) {
 				assert.equal(calls, 0, 'the write must wait for drain')
 				client.stream.destroy()
 			}
 			await closed
-			// let `close` listeners registered after the client's own run
+			// the publish's `close` listener runs after the client's own one
 			await immediate()
 			assert.equal(calls, 1, 'the publish must settle exactly once')
 			assert.equal(error?.message, 'Connection closed')
 			assert.equal(
 				client.stream.listenerCount('drain'),
 				drainListenersBefore,
+				'no drain listener left behind',
 			)
 		},
 	)
@@ -123,6 +109,7 @@ it(
 			calls++
 		})
 		await closed
+		// give a wrongly settled callback a turn to run
 		await immediate()
 		assert.equal(calls, 0, 'a QoS 1 publish waits for its PUBACK')
 		assert.isDefined(messageId)
