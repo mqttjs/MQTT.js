@@ -1646,7 +1646,8 @@ export default function abstractTest(server, config, ports) {
 				onConnect: (serverClient) =>
 					serverClient.connack(resumedConnack(1)),
 				onPublish: (serverClient, end, client) => {
-					client.once('offline', end)
+					// the reconnect timer is set only after 'offline' is emitted
+					client.once('offline', () => setImmediate(end))
 					serverClient.destroy()
 				},
 				reconnectPeriod: 1000,

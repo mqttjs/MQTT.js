@@ -726,7 +726,9 @@ Close the client, accepts the following options:
 
 - `force`: passing it to true will close the client right away, without
   waiting for the in-flight messages to be acked. This parameter is
-  optional.
+  optional. Without it, `end()` waits for the acks only while connected and
+  stops waiting when the connection closes; unacked QoS 1 and 2 publishes
+  then fail as described in [`publish`](#publish).
 - `options`: options of disconnect.
   - `reasonCode`: Disconnect Reason Code `number`
   - `properties`: `object`
