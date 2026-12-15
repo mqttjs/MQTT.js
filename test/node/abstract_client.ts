@@ -1607,7 +1607,7 @@ export default function abstractTest(server, config, ports) {
 
 		it('does not wait acks when force-closing', function _test(t, done) {
 			// non-running broker
-			const client = connect('mqtt://localhost:8993')
+			const client = connect({ port: 8993 })
 			client.publish('test', 'test', { qos: 1 })
 			client.end(true, done)
 		})
