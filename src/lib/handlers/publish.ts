@@ -159,6 +159,8 @@ const handlePublish: PacketHandler = (
 					const gotTopic = topicAliasRecv.getTopicByAlias(alias)
 					if (gotTopic) {
 						topic = gotTopic
+						// 3.3.2.3.4: treat the PUBLISH as if it carried the topic
+						packet.topic = topic
 						client.log(
 							'handlePublish :: topic complemented by alias. topic: %s - alias: %d',
 							topic,
@@ -298,9 +300,16 @@ const handlePublish: PacketHandler = (
 							done,
 						)
 					}
-					if (!code) {
-						client.emit('message', topic, message as Buffer, packet)
+					// a refused message reaches neither `message` nor
+					// `handleMessage`, as at QoS 2
+					if (code) {
+						client['_sendPacket'](
+							{ cmd: 'puback', messageId, reasonCode: code },
+							done,
+						)
+						return
 					}
+					client.emit('message', topic, message as Buffer, packet)
 					client.handleMessage(packet, (err) => {
 						if (err) {
 							return done && done(err)
