@@ -6,13 +6,15 @@ const path = require('path')
 const { version } = require('./package.json');
 
 const outdir = 'dist'
-const entry = './build/index.js'
+// ESM from src: named exports are live bindings, not copies of a CommonJS object (#2074)
+const cjsEntry = './build/index.js'
+const esmEntry = './src/index.ts'
 
 /**
  * @type {import('esbuild').BuildOptions}
  */
 const options = {
-    entryPoints: [entry],
+    entryPoints: [cjsEntry],
     bundle: true,
     outfile: `${outdir}/mqtt.js`,
     format: 'iife',
@@ -80,26 +82,12 @@ const options = {
     ],
 }
 
-// The entry is CommonJS, so without this wrapper the ESM bundle only gets a default export (#2074)
-function esmOptions() {
-    // `default` is exported on its own below, and `export const { default }` is a syntax error
-    const names = Object.keys(require(entry)).filter(name => name !== 'default')
-    return {
-        ...options,
-        entryPoints: undefined,
-        outfile: `${outdir}/mqtt.esm.js`,
-        format: 'esm',
-        minify: true,
-        stdin: {
-            resolveDir: __dirname,
-            contents: `
-                // require, not import, so the default export stays the module.exports object
-                const mqtt = require('${entry}')
-                export default mqtt
-                export const { ${names.join(', ')} } = mqtt
-            `,
-        },
-    }
+const esmOptions = {
+    ...options,
+    entryPoints: [esmEntry],
+    outfile: `${outdir}/mqtt.esm.js`,
+    format: 'esm',
+    minify: true,
 }
 
 async function run() {
@@ -107,7 +95,7 @@ async function run() {
     await rimraf(outdir)
     await build(options)
     await build({ ...options, minify: true, outfile: `${outdir}/mqtt.min.js` })
-    await build(esmOptions())
+    await build(esmOptions)
 
     console.log(`Build time: ${Date.now() - start}ms`)
     console.log('Build output:')
