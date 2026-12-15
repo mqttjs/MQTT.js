@@ -2159,8 +2159,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const closeStores = () => {
 			if (!force) {
 				// A graceful shutdown may have stopped waiting when the
-				// connection closed. Settle the callers while leaving the
-				// packets in the outgoing store for session resumption.
+				// connection closed. Settle the callers; the packets stay in
+				// the outgoing store, which keeps them if it is not clean.
 				// Volatile entries are already gone: the stream's 'close'
 				// handler flushed them.
 				const publishCallbacks: PacketCallback[] = []
@@ -2169,7 +2169,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					delete this.outgoing[messageId]
 				}
 				this.log(
-					'end :: closeStores: %d unacked messages kept for session resumption',
+					'end :: closeStores: settling %d unacked messages',
 					publishCallbacks.length,
 				)
 				for (const callback of publishCallbacks) {

@@ -1613,6 +1613,20 @@ export default function abstractTest(server, config, ports) {
 			client.end(true, done)
 		})
 
+		it('removes its close listener once the acks arrive', function _test(t, done) {
+			const client = connect()
+
+			client.once('connect', () => {
+				const closeListeners = client.listenerCount('close')
+				client.publish('test', 'test', { qos: 1 })
+				client.end((err) => {
+					assert.ifError(err)
+					assert.equal(client.listenerCount('close'), closeListeners)
+					done()
+				})
+			})
+		})
+
 		const endWithoutAckCases = [
 			{
 				name: 'when ended before the connack',
