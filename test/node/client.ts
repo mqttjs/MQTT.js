@@ -1021,7 +1021,7 @@ describe('MqttClient', () => {
 		)
 
 		it(
-			'QoS 0 publish and subscribe after end() are sent on connect()',
+			'QoS 0 publish and subscribe after end() are sent on connect(), and QoS 1 works again',
 			{
 				timeout: 5000,
 			},

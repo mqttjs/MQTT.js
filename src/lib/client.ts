@@ -1546,7 +1546,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.outgoingStore instanceof Store &&
 			this.outgoingStore.closed
 		) {
-			// end() emptied a clean store; connect() opens a new one
+			// end() emptied the built-in clean store; connect() opens a new default one
 			this.log('publish :: outgoingStore closed by end()')
 			this._refuse(callback, 'client disconnected')
 			return this
