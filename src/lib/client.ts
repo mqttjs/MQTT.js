@@ -2161,16 +2161,24 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				// A graceful shutdown may have stopped waiting when the
 				// connection closed. Settle the callers while leaving the
 				// packets in the outgoing store for session resumption.
+				// Volatile entries are already gone: the stream's 'close'
+				// handler flushed them.
 				const publishCallbacks: PacketCallback[] = []
 				for (const messageId in this.outgoing) {
-					const entry = this.outgoing[messageId]
-					if (!entry.volatile) {
-						delete this.outgoing[messageId]
-						publishCallbacks.push(entry.cb)
-					}
+					publishCallbacks.push(this.outgoing[messageId].cb)
+					delete this.outgoing[messageId]
 				}
+				this.log(
+					'end :: closeStores: %d unacked messages kept for session resumption',
+					publishCallbacks.length,
+				)
 				for (const callback of publishCallbacks) {
-					callback(new Error('client disconnecting'))
+					// unlike `client disconnecting`, the message may still be delivered
+					callback(
+						new Error(
+							'client disconnected before the message was acknowledged',
+						),
+					)
 				}
 			}
 
@@ -2246,7 +2254,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				setTimeout(finish, 10)
 			}
 			const onClose = () => {
-				this.log('end :: connection closed, not waiting for acks')
+				this.log(
+					'end :: connection closed, not waiting for %d acks',
+					Object.keys(this.outgoing).length,
+				)
 				this.removeListener('outgoingEmpty', onOutgoingEmpty)
 				finish()
 			}
