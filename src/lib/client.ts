@@ -2406,7 +2406,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _reconnect() {
 		this.log('_reconnect: emitting reconnect to client')
 		this.emit('reconnect')
+		// a 'reconnect' listener may have called end()
 		if (this.disconnecting) {
+			this.log(
+				'_reconnect: end() called from reconnect listener, aborting',
+			)
 			return
 		}
 		// a destroyed stream can still report `connected` until its async 'close'

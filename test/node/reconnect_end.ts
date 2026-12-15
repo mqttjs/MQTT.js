@@ -1,7 +1,7 @@
 import { describe, it, type TestContext } from 'node:test'
 import { once } from 'node:events'
 import net, { type AddressInfo } from 'node:net'
-import { setImmediate as immediate } from 'node:timers/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { assert } from 'chai'
 import { MqttClient } from '../../src'
 import { MqttServer } from './server'
@@ -33,9 +33,7 @@ async function fixture(t: TestContext) {
 		for (const socket of server.connectionList) socket.destroy()
 		await new Promise<void>((resolve) => server.close(() => resolve()))
 	})
-	await new Promise<void>((resolve) =>
-		client.once('connect', () => resolve()),
-	)
+	await once(client, 'connect')
 	return { client, attempts: () => attempts, packets: () => packets }
 }
 
@@ -57,8 +55,8 @@ describe('ending from a reconnect listener', () => {
 					if (automatic) client.stream.destroy()
 					else client.reconnect()
 					await ended
-					// Let the reconnect listener's caller return before inspecting attempts.
-					await immediate()
+					// outlast reconnectPeriod so a re-armed reconnect timer would fire
+					await delay(50)
 					assert.equal(
 						attempts(),
 						1,
@@ -73,9 +71,7 @@ describe('ending from a reconnect listener', () => {
 			{ timeout: 3000 },
 			async (t) => {
 				const { client, attempts, packets } = await fixture(t)
-				const reconnected = new Promise<void>((resolve) =>
-					client.once('connect', () => resolve()),
-				)
+				const reconnected = once(client, 'connect')
 				if (automatic) client.stream.destroy()
 				else client.reconnect()
 				await reconnected
