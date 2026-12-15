@@ -69,6 +69,18 @@ export default class Store implements IStore {
 		this._inflights = new Map()
 	}
 
+	/** @internal true once close() has dropped the packets of a clean store */
+	get closed() {
+		return this._inflights === null
+	}
+
+	/** @internal connect() reuses a clean store from options after end() */
+	open() {
+		if (this._inflights === null) {
+			this._inflights = new Map()
+		}
+	}
+
 	/**
 	 * Adds a packet to the store, a packet is
 	 * anything that has a messageId property.
