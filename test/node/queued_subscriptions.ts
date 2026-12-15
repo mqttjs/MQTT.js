@@ -158,6 +158,27 @@ describe('subscriptions queued while offline', () => {
 			}
 		}
 		it(
+			`fails queued requests when MQTT ${version} ends after a failed retry`,
+			{ timeout: 5000 },
+			async (t) => {
+				const { client, sockets } = await fixture(
+					t,
+					version,
+					true,
+					true,
+				)
+				const closed = once(client, 'close')
+				sockets[0].destroy()
+				await closed
+				const queued = client.subscribeAsync('queued')
+				const failed = once(client, 'close')
+				client.reconnect()
+				await failed
+				await client.endAsync()
+				await rejects(queued, /Connection closed/)
+			},
+		)
+		it(
 			`still fails an in-flight subscription when MQTT ${version} disconnects before SUBACK`,
 			{ timeout: 5000 },
 			async (t) => {
