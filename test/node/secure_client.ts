@@ -453,6 +453,7 @@ describe('MqttSecureClient', () => {
 			if (process.platform !== 'win32') {
 				fs.rmSync(socketPath, { force: true })
 			}
+			let servedByUnixServer = false
 			const unixServer = new MqttSecureServer(
 				{
 					key: fs.readFileSync(KEY),
@@ -460,6 +461,7 @@ describe('MqttSecureClient', () => {
 				},
 				(serverClient) => {
 					serverClient.on('connect', () => {
+						servedByUnixServer = true
 						serverClient.connack({ returnCode: 0 })
 					})
 				},
@@ -480,8 +482,31 @@ describe('MqttSecureClient', () => {
 				})
 
 				client.once('connect', () => {
+					assert.isTrue(
+						servedByUnixServer,
+						'CONNACK not from the socket',
+					)
 					client.end((err) => finish(err))
 				})
+			})
+		})
+
+		it('should drop a websocket path when servers switches to mqtts', function _test(t, done) {
+			// connect() keeps `path` for ws, then `servers` connects over mqtts
+			const client = mqtt.connect({
+				protocol: 'wss',
+				path: '/mqtt',
+				servers: [{ protocol: 'mqtts', host: 'localhost', port }],
+				rejectUnauthorized: false,
+				reconnectPeriod: 0,
+			} as IClientOptions)
+
+			client.once('error', (err) => {
+				client.end(true, () => done(err))
+			})
+
+			client.once('connect', () => {
+				client.end((err) => done(err))
 			})
 		})
 
