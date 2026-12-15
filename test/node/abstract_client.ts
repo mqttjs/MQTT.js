@@ -4,6 +4,7 @@
 import { assert } from 'chai'
 import sinon from 'sinon'
 import fs from 'fs'
+import { once } from 'events'
 import levelStore from 'mqtt-level-store'
 import {
 	generate,
@@ -16,6 +17,7 @@ import {
 import { type DoneCallback, ErrorWithReasonCode } from 'src/lib/shared'
 import { fail } from 'assert'
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
+import type Connection from 'mqtt-connection'
 import Store from '../../src/lib/store'
 import serverBuilderFn from './server_helpers_for_client_tests'
 import handlePubrel from '../../src/lib/handlers/pubrel'
@@ -2191,10 +2193,7 @@ export default function abstractTest(server, config, ports) {
 			)
 
 			assert.strictEqual(sendSpy.callCount, 0)
-			client.end()
-			client.on('connect', () => {
-				done()
-			})
+			client.end((err) => done(err))
 		})
 
 		it(
@@ -4812,6 +4811,172 @@ export default function abstractTest(server, config, ports) {
 			},
 		)
 
+		for (const force of [false, true]) {
+			it(
+				`should close the connection when ${force ? 'force-ended' : 'ended'} before the connack arrives`,
+				{ timeout: 10000 },
+				function _test(t, done) {
+					const { check, finish, deadline } = guardDone(done)
+					const reconnectPeriod = 100
+					let client: mqtt.MqttClient | null = null
+					let endCallbacks = 0
+					let reconnects = 0
+					// the broker sees its side of the socket close on its own schedule
+					let socketClosed = false
+					const maybeFinish = () => {
+						if (endCallbacks === 0 || !socketClosed) return
+						// long enough for a wrongly armed reconnect timer to fire
+						setTimeout(() => {
+							check(() => {
+								assert.equal(
+									endCallbacks,
+									1,
+									'end callback count',
+								)
+								assert.equal(
+									reconnects,
+									0,
+									'reconnects after end',
+								)
+							})
+							finish()
+						}, reconnectPeriod * 3)
+					}
+
+					// never answers the CONNECT
+					const server2 = serverBuilder(
+						config.protocol,
+						(serverClient) => {
+							serverClient.on('connect', () => {
+								deadline(3000, 'end() left the connection open')
+								client.end(force, (err) => {
+									check(() => assert.notOk(err))
+									endCallbacks++
+									maybeFinish()
+								})
+							})
+						},
+					)
+
+					server2.on('connection', (socket) => {
+						socket.on('close', () => {
+							socketClosed = true
+							maybeFinish()
+						})
+					})
+
+					server2.listen(ports.PORTAND54, () => {
+						client = connect({
+							host: 'localhost',
+							port: ports.PORTAND54,
+							reconnectPeriod,
+						})
+						client.on('error', (err) => {
+							check(() =>
+								assert.fail(`unexpected error: ${err.message}`),
+							)
+						})
+						client.on('reconnect', () => {
+							reconnects++
+						})
+					})
+				},
+			)
+		}
+
+		// The first connection is ended, then a reconnect starts. Its socket's
+		// 'close' must land before that, not on the next connection.
+		const endThenReconnectCases: {
+			name: string
+			firstConnect: (
+				serverClient: Connection,
+				client: mqtt.MqttClient,
+			) => void
+		}[] = [
+			{
+				name: 'ended before its connack',
+				firstConnect: (serverClient, client) => {
+					client.end()
+					client.reconnect()
+				},
+			},
+			{
+				// the refusal destroys the stream, its 'close' still pending
+				name: 'refused and then ended',
+				firstConnect: (serverClient, client) => {
+					client.once('error', () => {
+						client.end(() => client.reconnect())
+					})
+					const rcNotAuthorized = version === 5 ? 135 : 5
+					serverClient.connack(
+						version === 5
+							? { reasonCode: rcNotAuthorized }
+							: { returnCode: rcNotAuthorized },
+					)
+				},
+			},
+		]
+
+		for (const { name, firstConnect } of endThenReconnectCases) {
+			it(
+				`should not let a connection ${name} disturb the next one`,
+				{ timeout: 10000 },
+				function _test(t, done) {
+					const { check, finish, deadline } = guardDone(done)
+					let client: mqtt.MqttClient | null = null
+					let connections = 0
+					let reconnected = false
+					const lateEvents: string[] = []
+
+					const server2 = serverBuilder(
+						config.protocol,
+						(serverClient) => {
+							serverClient.on('connect', () => {
+								connections++
+								if (connections === 1) {
+									deadline(
+										3000,
+										'the second connection never connected',
+									)
+									firstConnect(serverClient, client)
+									return
+								}
+								serverClient.connack(
+									version === 5
+										? { reasonCode: 0 }
+										: { returnCode: 0 },
+								)
+							})
+						},
+					)
+
+					server2.listen(ports.PORTAND54, () => {
+						client = connect({
+							host: 'localhost',
+							port: ports.PORTAND54,
+							reconnectPeriod: 1000,
+						})
+						client.on('reconnect', () => {
+							reconnected = true
+						})
+						client.on('close', () => {
+							if (reconnected) lateEvents.push('close')
+						})
+						client.on('offline', () => {
+							if (reconnected) lateEvents.push('offline')
+						})
+						client.on('connect', () => {
+							check(() => {
+								assert.equal(connections, 2)
+								assert.deepEqual(lateEvents, [])
+							})
+							client.end((err) => finish(err))
+						})
+					})
+				},
+			)
+		}
+
 		it('should reconnect on connack error if requested', function _test(t, done) {
 			let connackErrors = 0
 			const rcNotAuthorized = 135
@@ -5059,6 +5224,85 @@ export default function abstractTest(server, config, ports) {
 				} else {
 					assert.isTrue(reconnectEvent)
 				}
+			})
+		})
+
+		// MQTT 5 resubscribes with one SUBSCRIBE per topic, so collect `count` topics
+		const nextSubscribedTopics = (count: number) =>
+			new Promise<string[]>((resolve) => {
+				server.once('client', (serverClient) => {
+					const topics: string[] = []
+					serverClient.on('subscribe', (packet) => {
+						topics.push(
+							...packet.subscriptions.map((sub) => sub.topic),
+						)
+						if (topics.length >= count) resolve(topics)
+					})
+				})
+			})
+
+		// `__proto__` used to change the prototype of the resubscribe map and
+		// `resubscribe` collided with the internal force-resubscribe flag
+		for (const reservedTopic of ['__proto__', 'resubscribe']) {
+			for (const resetSubscriptions of [false, true]) {
+				it(
+					`should resubscribe to \`${reservedTopic}\` ${resetSubscriptions ? 'after resetting subscriptions' : 'when reconnecting'}`,
+					{ timeout: 5000 },
+					async function _test() {
+						const client = connect({ reconnectPeriod: 100 })
+						const topics = [reservedTopic, 'hello']
+						try {
+							await once(client, 'connect')
+							await client.subscribeAsync(topics)
+							if (resetSubscriptions) {
+								client.options.resubscribe = false
+								const reconnected = once(client, 'connect')
+								client.stream.end()
+								await reconnected
+								client.options.resubscribe = true
+								await client.subscribeAsync(topics)
+							}
+							const nextSubscribe = nextSubscribedTopics(
+								topics.length,
+							)
+							client.stream.end()
+							assert.deepEqual(await nextSubscribe, topics)
+						} finally {
+							await client.endAsync()
+						}
+					},
+				)
+			}
+
+			it(
+				`should not resubscribe to \`${reservedTopic}\` after unsubscribing it`,
+				{ timeout: 5000 },
+				async function _test() {
+					const client = connect({ reconnectPeriod: 100 })
+					try {
+						await once(client, 'connect')
+						await client.subscribeAsync([reservedTopic, 'hello'])
+						await client.unsubscribeAsync(reservedTopic)
+						const nextSubscribe = nextSubscribedTopics(1)
+						client.stream.end()
+						assert.deepEqual(await nextSubscribe, ['hello'])
+					} finally {
+						await client.endAsync()
+					}
+				},
+			)
+		}
+
+		it('should reject a subscription map entry without a valid qos', function _test(t, done) {
+			const client = connect()
+			client.on('connect', () => {
+				client.subscribe({ 'a/b': {} } as any, (err) => {
+					assert.instanceOf(err, Error)
+					assert.equal(err.message, 'Invalid qos for topic a/b')
+					// the connection must survive a malformed map
+					assert.isTrue(client.connected)
+					client.end(true, done)
+				})
 			})
 		})
 

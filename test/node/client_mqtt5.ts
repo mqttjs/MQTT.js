@@ -2487,6 +2487,237 @@ describe('MQTT 5.0', () => {
 		},
 	)
 
+	// 3.2.2.3: a repeated CONNACK property other than User Property is a
+	// Protocol Error. 4.13: a property cut short is a Malformed Packet.
+	const connackWithProperties = (properties: number[], reasonCode = 0) =>
+		Buffer.from([
+			0x20,
+			// flags, reason code and the property length byte
+			3 + properties.length,
+			0x00,
+			reasonCode,
+			properties.length,
+			...properties,
+		])
+	/** User Property "k" with a one-character value. */
+	const userProperty = (value: string) => [
+		0x26,
+		0x00,
+		0x01,
+		0x6b,
+		0x00,
+		0x01,
+		value.charCodeAt(0),
+	]
+
+	for (const { name, properties, port, code, reason } of [
+		{
+			name: 'serverKeepAlive',
+			properties: [0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+			port: ports.PORTAND353,
+			code: 130,
+			reason: 'serverKeepAlive included more than once',
+		},
+		{
+			// a repeat that does not throw: it only turns off the QoS check
+			name: 'maximumQoS',
+			properties: [0x24, 0x01, 0x24, 0x00],
+			port: ports.PORTAND354,
+			code: 130,
+			reason: 'maximumQoS included more than once',
+		},
+		{
+			// mqtt-packet parses it as -1
+			name: 'serverKeepAlive',
+			properties: [0x13, 0x01],
+			port: ports.PORTAND358,
+			code: 129,
+			reason: 'serverKeepAlive cut short',
+		},
+		{
+			name: 'receiveMaximum',
+			properties: [0x21],
+			port: ports.PORTAND359,
+			code: 129,
+			reason: 'receiveMaximum cut short',
+		},
+	]) {
+		it(
+			`should reject a CONNACK with ${reason}`,
+			{ timeout: 5000 },
+			function _test(t, done) {
+				const server2 = new MqttServer((serverClient) => {
+					serverClient.on('connect', () => {
+						serverClient.stream.write(
+							connackWithProperties(properties),
+						)
+					})
+				}).listen(port)
+				const client = mqtt.connect({
+					host: 'localhost',
+					port,
+					protocolVersion: 5,
+					reconnectPeriod: 0,
+				})
+				let error: ErrorWithReasonCode
+				let finished = false
+				const finish = (err?: Error) => {
+					if (finished) return
+					finished = true
+					client.end(true, () => server2.close(() => done(err)))
+				}
+				client.on('connect', () => {
+					finish(
+						new Error(`a CONNACK with ${name} in error connected`),
+					)
+				})
+				client.on('error', (err: ErrorWithReasonCode) => {
+					error = err
+				})
+				client.on('close', () => {
+					try {
+						assert.strictEqual(error?.code, code)
+						assert.include(error.message, reason)
+						assert.isFalse(client.connected)
+					} catch (assertErr) {
+						return finish(assertErr as Error)
+					}
+					finish()
+				})
+			},
+		)
+	}
+
+	it(
+		'should drop a PUBLISH in the same chunk as a CONNACK with a repeated property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.stream.write(
+						Buffer.concat([
+							connackWithProperties([
+								0x13, 0x00, 0x05, 0x13, 0x00, 0x06,
+							]),
+							mqttPacket.generate(
+								{
+									cmd: 'publish',
+									topic: 'after/teardown',
+									payload: 'x',
+									qos: 0,
+									dup: false,
+									retain: false,
+								},
+								{ protocolVersion: 5 },
+							),
+						]),
+					)
+				})
+			}).listen(ports.PORTAND355)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND355,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			let delivered: string
+			client.on('error', () => {})
+			client.on('message', (topic) => {
+				delivered = topic
+			})
+			client.on('close', () => {
+				// the PUBLISH would be handled on the tick after the CONNACK
+				setImmediate(() =>
+					client.end(true, () =>
+						server2.close(() =>
+							done(
+								delivered &&
+									new Error(
+										`delivered ${delivered} after the teardown`,
+									),
+							),
+						),
+					),
+				)
+			})
+		},
+	)
+
+	it(
+		'should not reconnect after a refused CONNACK that repeats a property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			let connects = 0
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					connects++
+					serverClient.stream.write(
+						// 0x86 Bad User Name or Password
+						connackWithProperties(
+							[0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+							0x86,
+						),
+					)
+				})
+			}).listen(ports.PORTAND357)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND357,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+			})
+			client.on('error', () => {})
+			client.once('close', () => {
+				setTimeout(() => {
+					client.end(true, () =>
+						server2.close(() =>
+							done(
+								connects !== 1 &&
+									new Error(`connected ${connects} times`),
+							),
+						),
+					)
+				}, 200)
+			})
+		},
+	)
+
+	it(
+		'should accept a CONNACK that repeats a User Property',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.stream.write(
+						connackWithProperties([
+							...userProperty('a'),
+							...userProperty('b'),
+						]),
+					)
+				})
+			}).listen(ports.PORTAND356)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND356,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			const finish = (err?: Error) =>
+				client.end(true, () => server2.close(() => done(err)))
+			client.on('error', finish)
+			client.on('connect', (connack) => {
+				try {
+					assert.deepEqual(connack.properties.userProperties, {
+						k: ['a', 'b'],
+					})
+				} catch (assertErr) {
+					return finish(assertErr as Error)
+				}
+				finish()
+			})
+		},
+	)
+
 	it(
 		'should not write CONNACK properties into the user options object',
 		{
@@ -3883,16 +4114,29 @@ describe('MQTT 5.0', () => {
 				})
 
 				serverClient.on('puback', (packet) => {
-					assert.strictEqual(packet.reasonCode, 128)
+					let failure: Error | undefined
+					try {
+						assert.strictEqual(packet.reasonCode, 128)
+						assert.deepEqual(delivered, [])
+					} catch (err) {
+						failure = err as Error
+					}
 					client.end(true, (err1) => {
 						serverThatSendsErrors.close((err2) => {
-							done(err1 || err2)
+							done(failure || err1 || err2)
 						})
 					})
 				})
 			})
 
 			const client = mqtt.connect(opts)
+			// a refused message must not reach the application
+			const delivered: string[] = []
+			client.on('message', (topic) => delivered.push(`message ${topic}`))
+			client.handleMessage = (packet, callback) => {
+				delivered.push(`handleMessage ${packet.topic}`)
+				callback()
+			}
 			client.once('connect', () => {
 				client.subscribe('a/b', { qos: 1 })
 			})
@@ -4041,6 +4285,13 @@ describe('MQTT 5.0', () => {
 				},
 			}
 			const client = mqtt.connect(opts)
+			// a refused message must not reach the application
+			const delivered: string[] = []
+			client.on('message', (topic) => delivered.push(`message ${topic}`))
+			client.handleMessage = (packet, callback) => {
+				delivered.push(`handleMessage ${packet.topic}`)
+				callback()
+			}
 			client.once('connect', () => {
 				client.subscribe('a/b', { qos: 1 })
 			})
@@ -4056,10 +4307,16 @@ describe('MQTT 5.0', () => {
 				})
 
 				serverClient.on('pubrec', (packet) => {
-					assert.strictEqual(packet.reasonCode, 128)
+					let failure: Error | undefined
+					try {
+						assert.strictEqual(packet.reasonCode, 128)
+						assert.deepEqual(delivered, [])
+					} catch (err) {
+						failure = err as Error
+					}
 					client.end(true, (err1) => {
 						serverThatSendsErrors.close((err2) => {
-							done(err1 || err2)
+							done(failure || err1 || err2)
 						})
 					})
 				})

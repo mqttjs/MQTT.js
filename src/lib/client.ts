@@ -81,6 +81,127 @@ const encodedSize = (packet: Packet, opts: IClientOptions) => {
 	return size
 }
 
+/**
+ * Bytes of a string, Buffer or typed array; 0 when absent, Infinity for any
+ * other type so the caller falls back to the exact count.
+ */
+const byteSize = (value: unknown) => {
+	if (value == null) {
+		return 0
+	}
+	return typeof value === 'string' || ArrayBuffer.isView(value)
+		? Buffer.byteLength(value as string | Buffer)
+		: Infinity
+}
+
+/**
+ * Bytes of one user property pair: id 1 + two lengths of 2. Only a string is
+ * sized: mqtt-packet writes any other value as its `toString()`.
+ */
+const userPropertySize = (key: string, value: unknown) =>
+	typeof value === 'string'
+		? 5 + Buffer.byteLength(key) + Buffer.byteLength(value)
+		: Infinity
+
+/** Longest MQTT string or binary field: its length is 2 bytes (MQTT 5 1.5.4, 1.5.6) */
+const MAX_FIELD_BYTES = 0xffff
+
+/** True when `value` is a string or binary field longer than `MAX_FIELD_BYTES`. */
+const isOverlong = (value: unknown) => {
+	if (typeof value === 'string') {
+		// a UTF-16 unit is at most 3 UTF-8 bytes: count only when it could overflow
+		return (
+			value.length > MAX_FIELD_BYTES / 3 &&
+			Buffer.byteLength(value) > MAX_FIELD_BYTES
+		)
+	}
+	return ArrayBuffer.isView(value) && value.byteLength > MAX_FIELD_BYTES
+}
+
+/** mqtt-packet writes a user property key or value as its `toString()`. */
+const isOverlongPart = (part: unknown) => isOverlong(String(part))
+
+/**
+ * Name of the first MQTT 5 property that `isOverlong`. Walks the keys without
+ * allocating: it runs on every publish.
+ */
+const overlongProperty = (
+	properties: Record<string, any> | undefined,
+	prefix: string,
+): string | undefined => {
+	for (const name in properties) {
+		const value = properties[name]
+		if (name !== 'userProperties') {
+			// mqtt-packet writes each element of an array value as a property
+			if (
+				Array.isArray(value)
+					? value.some(isOverlong)
+					: isOverlong(value)
+			) {
+				return `${prefix}.${name}`
+			}
+			continue
+		}
+		for (const key in value) {
+			const pairValue = value[key]
+			if (
+				isOverlongPart(key) ||
+				(Array.isArray(pairValue)
+					? pairValue.some(isOverlongPart)
+					: isOverlongPart(pairValue))
+			) {
+				return `${prefix}.userProperties`
+			}
+		}
+	}
+	return undefined
+}
+
+/** The error for a refused packet with a field over `MAX_FIELD_BYTES`. */
+const overlongError = (packet: string, field: string) =>
+	new Error(
+		`${packet} refused: ${field} must not exceed ${MAX_FIELD_BYTES} bytes`,
+	)
+
+/**
+ * Bytes `packet` takes on the wire at most, without encoding it. Must never be
+ * below the size mqtt-packet encodes: it counts a Topic Alias and the longest
+ * Remaining Length and properties length. Reads enumerable keys only, the
+ * ones object literals and JSON make.
+ */
+const publishSizeUpperBound = (packet: IPublishPacket) => {
+	const header = 1 + 4 // fixed header + longest Remaining Length
+	const variable = 2 + 2 + 4 + 3 // topic length + id + properties length + alias
+	let size =
+		header + variable + byteSize(packet.topic) + byteSize(packet.payload)
+	const props = packet.properties
+	if (!props) {
+		return size
+	}
+	// for...in: no entry arrays on the hot path
+	for (const name in props) {
+		const value = props[name]
+		if (value == null) continue
+		if (typeof value === 'number' || typeof value === 'boolean') {
+			// id 1 + at most 4 bytes
+			size += 5
+		} else if (name === 'userProperties') {
+			for (const key in value) {
+				const v = value[key]
+				if (!Array.isArray(v)) {
+					size += userPropertySize(key, v)
+				} else {
+					for (const item of v) size += userPropertySize(key, item)
+				}
+			}
+		} else {
+			// id 1 + length 2
+			size += 3 + byteSize(value)
+		}
+	}
+	return size
+}
+
 const defaultConnectOptions: IClientOptions = {
 	keepalive: 60,
 	reschedulePings: true,
@@ -422,8 +543,6 @@ export type ISubscriptionMap = {
 	 * object which has topic names as object keys and as value the options, like {'test1': {qos: 0}, 'test2': {qos: 2}}.
 	 */
 	[topic: string]: IClientSubscribeOptions
-} & {
-	resubscribe?: boolean
 }
 
 export interface IClientUnsubscribeProperties {
@@ -600,6 +719,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private connackReceived: boolean
 
 	/**
+	 * Streams that have emitted 'close', which `_cleanUp` must not wait for.
+	 * `destroyed` cannot tell: Node streams set it before 'close' is emitted,
+	 * and the `wx` stream only after.
+	 */
+	private _closedStreams = new WeakSet<IStream>()
+
+	/**
 	 * Set while a refused CONNACK is torn down, so neither `_cleanUp` nor the
 	 * `close` handler arms a retry: closing the socket must not by itself
 	 * retry a connection the broker actively denied. `handleConnack` arms the
@@ -734,8 +860,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.queueQoSZero =
 			options.queueQoSZero === undefined ? true : options.queueQoSZero
 
-		// map of subscribed topics to support reconnection
-		this._resubscribeTopics = {}
+		// map of subscribed topics to support reconnection. Null prototype so
+		// topics like `__proto__` and `constructor` are plain keys
+		this._resubscribeTopics = Object.create(null)
 
 		// map of a subscribe messageId and a topic
 		this.messageIdToTopic = {}
@@ -1172,8 +1299,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.stream.on('error', streamErrorHandler)
 
 		// Echo stream close
-		this.stream.on('close', () => {
+		const { stream } = this
+		stream.on('close', () => {
 			this.log('(%s)stream :: on close', this.options.clientId)
+			this._closedStreams.add(stream)
 			this._flushVolatile()
 			this.log('stream: emit close to MqttClient')
 			this.emit('close')
@@ -1225,6 +1354,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		this._authenticationMethod =
 			connectPacket.properties?.authenticationMethod
+
+		// per attempt: `transformWsUrl` may change the options before a reconnect
+		const overlong = this._overlongConnectField(connectPacket)
+		if (overlong) {
+			this.log('connect :: refused, %s is too long', overlong)
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() =>
+				this.emit('error', overlongError('Connect', overlong)),
+			)
+			return this
+		}
 
 		// avoid message queue
 		this._writePacket(connectPacket)
@@ -1525,6 +1666,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			| ClientSubscribeCallback,
 		callback?: ClientSubscribeCallback,
 	): MqttClient {
+		return this._subscribe(topicObject, false, opts, callback)
+	}
+
+	/**
+	 * Implementation of {@link subscribe}. `resubscribe` is internal: when true
+	 * the already-subscribed check is bypassed so reconnects re-send every topic.
+	 */
+	private _subscribe(
+		topicObject: string | string[] | ISubscriptionMap,
+		resubscribe: boolean,
+		opts?:
+			| IClientSubscribeOptions
+			| IClientSubscribeProperties
+			| ClientSubscribeCallback,
+		callback?: ClientSubscribeCallback,
+	): MqttClient {
 		const version = this.options.protocolVersion
 
 		if (typeof opts === 'function') {
@@ -1533,9 +1690,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		callback = callback || this.noop
 
-		// force re-subscribe on reconnect. This is only true
-		// when provided `topicObject` is `this._resubscribeTopics`
-		let resubscribe = false
 		let topicsList = []
 
 		if (typeof topicObject === 'string') {
@@ -1544,8 +1698,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		} else if (Array.isArray(topicObject)) {
 			topicsList = topicObject
 		} else if (typeof topicObject === 'object') {
-			resubscribe = topicObject.resubscribe
-			delete topicObject.resubscribe
 			topicsList = Object.keys(topicObject)
 		}
 
@@ -1573,6 +1725,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		opts = { ...defaultOpts, ...opts } as IClientSubscribeOptions
 
 		const { properties } = opts
+
+		// before the topics are kept for resubscribe
+		const overlong = this._overlongField(topicsList, properties)
+		if (overlong) {
+			this.log('subscribe :: refused, %s is too long', overlong)
+			setImmediate(callback, overlongError('Subscribe', overlong))
+			return this
+		}
 
 		const subs: ISubscriptionRequest[] = []
 
@@ -1631,6 +1791,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		if (!subs.length) {
 			callback(null, [])
+			return this
+		}
+
+		// a subscription map carries its options per topic, so a missing or
+		// malformed entry only surfaces here - without this the packet layer
+		// gets `qos: undefined` and destroys the connection
+		const invalidQos = subs.find(
+			(sub) => sub.qos !== 0 && sub.qos !== 1 && sub.qos !== 2,
+		)
+		if (invalidQos) {
+			setImmediate(
+				callback,
+				new Error(`Invalid qos for topic ${invalidQos.topic}`),
+			)
 			return this
 		}
 
@@ -1844,6 +2018,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const invalidTopic = validations.validateTopics(topic)
 		if (invalidTopic !== null) {
 			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			return this
+		}
+
+		// before it is queued for the next connection
+		const overlong = this._overlongField(
+			topic,
+			typeof opts === 'object' ? opts.properties : undefined,
+		)
+		if (overlong) {
+			this.log('unsubscribe :: refused, %s is too long', overlong)
+			setImmediate(callback, overlongError('Unsubscribe', overlong))
 			return this
 		}
 
@@ -2288,10 +2473,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			done?.()
 			return
 		}
+		// read before `destroy()`, which may emit 'close' and call `done` itself
+		const streamClosed = this._closedStreams.has(this.stream)
 
 		if (done) {
 			this.log('_cleanUp :: done callback provided for on stream close')
-			this.stream.on('close', done)
+			// once: the `wx` stream can emit 'close' twice
+			this.stream.once('close', done)
 		}
 
 		this.log('_cleanUp :: forced? %s', forced)
@@ -2304,6 +2492,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this.options.clientId,
 			)
 			this.stream.destroy()
+		} else if (!this.connected) {
+			// No session to close: `_sendPacket` would only queue the DISCONNECT
+			// and leave the socket and its CONNACK timer alive.
+			if (streamClosed) {
+				// destroying it again would make `wx` emit a second 'close'
+				this.log(
+					'_cleanUp :: (%s) :: not connected, stream already closed',
+					this.options.clientId,
+				)
+			} else {
+				this.log(
+					'_cleanUp :: (%s) :: not connected, destroying stream',
+					this.options.clientId,
+				)
+				this.stream.destroy()
+			}
 		} else {
 			const packet: IDisconnectPacket = { cmd: 'disconnect', ...opts }
 			this.log(
@@ -2338,7 +2542,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this._destroyKeepaliveManager()
 
-		if (done && !this.connected) {
+		if (done && streamClosed) {
 			this.log(
 				'_cleanUp :: (%s) :: removing stream `done` callback `close` listener',
 				this.options.clientId,
@@ -2474,9 +2678,58 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
-	/** Checks an outgoing MQTT 5 PUBLISH against the server CONNACK limits. */
+	/** Name of the first CONNECT field that `isOverlong`. */
+	private _overlongConnectField(packet: IConnectPacket): string | undefined {
+		const fields = {
+			clientId: packet.clientId,
+			username: packet.username,
+			password: packet.password,
+			'will.topic': packet.will?.topic,
+			'will.payload': packet.will?.payload,
+		}
+		const name = Object.keys(fields).find((key) => isOverlong(fields[key]))
+		if (name) {
+			return name
+		}
+		// 3.1 and 3.1.1 do not encode properties
+		if (this.options.protocolVersion !== 5) {
+			return undefined
+		}
+		return (
+			overlongProperty(packet.properties, 'properties') ||
+			overlongProperty(packet.will?.properties, 'will.properties')
+		)
+	}
+
+	/** Name of the first topic or MQTT 5 property that `isOverlong`. */
+	private _overlongField(
+		topics: unknown,
+		properties: Record<string, any> | undefined,
+	): string | undefined {
+		if (
+			Array.isArray(topics) ? topics.some(isOverlong) : isOverlong(topics)
+		) {
+			return 'topic'
+		}
+		// 3.1 and 3.1.1 do not encode properties
+		return this.options.protocolVersion === 5
+			? overlongProperty(properties, 'properties')
+			: undefined
+	}
+
+	/**
+	 * Checks an outgoing PUBLISH: field lengths, then for MQTT 5 the server
+	 * CONNACK limits. Runs again when a stored publish is replayed.
+	 */
 	private _checkOutgoingPublish(packet: Packet): Error | undefined {
-		if (this.options.protocolVersion !== 5 || packet.cmd !== 'publish') {
+		if (packet.cmd !== 'publish') {
+			return undefined
+		}
+		const overlong = this._overlongField(packet.topic, packet.properties)
+		if (overlong) {
+			return overlongError('Publish', overlong)
+		}
+		if (this.options.protocolVersion !== 5) {
 			return undefined
 		}
 		// [MQTT-3.3.4-6]
@@ -2502,8 +2755,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				'Publish refused: the server does not support retained messages (Retain Available is 0)',
 			)
 		}
-		// [MQTT-3.2.2-15]
-		if (server.maximumPacketSize) {
+		// [MQTT-3.2.2-15]: count exactly only when the bound is over the limit
+		if (
+			server.maximumPacketSize &&
+			publishSizeUpperBound(packet) > server.maximumPacketSize
+		) {
 			const size = encodedSize(this._publishAsSent(packet), this.options)
 			if (size > server.maximumPacketSize) {
 				return new Error(
@@ -2546,7 +2802,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/** Fails a refused publish, freeing its message id and store entry. */
 	private _failPublish(packet: IPublishPacket, err: Error, cb: DoneCallback) {
-		this.log('_failPublish :: %s', err.message)
+		this.log(
+			'_failPublish :: messageId %d, topic %s: %s',
+			packet.messageId,
+			packet.topic?.slice(0, 64),
+			err.message,
+		)
 		const { messageId } = packet
 		const entry = packet.qos > 0 ? this.outgoing[messageId] : undefined
 		if (!entry) {
@@ -2843,24 +3104,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						topicI < _resubscribeTopicsKeys.length;
 						topicI++
 					) {
-						const resubscribeTopic: ISubscriptionMap = {}
+						const resubscribeTopic: ISubscriptionMap =
+							Object.create(null)
 						resubscribeTopic[_resubscribeTopicsKeys[topicI]] =
 							this._resubscribeTopics[
 								_resubscribeTopicsKeys[topicI]
 							]
-						resubscribeTopic.resubscribe = true
-						this.subscribe(resubscribeTopic, {
+						this._subscribe(resubscribeTopic, true, {
 							properties:
 								resubscribeTopic[_resubscribeTopicsKeys[topicI]]
 									.properties,
 						})
 					}
 				} else {
-					this._resubscribeTopics.resubscribe = true
-					this.subscribe(this._resubscribeTopics)
+					this._subscribe(this._resubscribeTopics, true)
 				}
 			} else {
-				this._resubscribeTopics = {}
+				this._resubscribeTopics = Object.create(null)
 			}
 		}
 
