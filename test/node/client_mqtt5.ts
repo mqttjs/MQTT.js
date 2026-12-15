@@ -11,6 +11,7 @@ import mqttPacket, {
 } from 'mqtt-packet'
 import mqtt, { type ErrorWithReasonCode } from '../../src'
 import { EventEmitter } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import handlePacket from '../../src/lib/handlers'
 
 const ports = getPorts(1)
@@ -2973,7 +2974,7 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
-		'should not let the broker re-enable a disabled keepalive',
+		'should use the Server Keep Alive when keepalive is disabled',
 		{
 			timeout: 15000,
 		},
@@ -2994,8 +2995,12 @@ describe('MQTT 5.0', () => {
 				serverClient.on('connect', () => {
 					serverClient.connack({
 						reasonCode: 0,
-						properties: { serverKeepAlive: 16 },
+						properties: { serverKeepAlive: 1 },
 					})
+				})
+				serverClient.on('pingreq', () => {
+					serverClient.pingresp()
+					finish()
 				})
 			}).listen(ports.PORTAND335)
 
@@ -3009,16 +3014,17 @@ describe('MQTT 5.0', () => {
 
 			const client = mqtt.connect(opts)
 			client.on('error', (error) => finish(error))
+			client.on('close', () =>
+				finish(new Error('closed before sending a PINGREQ')),
+			)
 			client.on('connect', () => {
 				try {
-					assert.strictEqual(client.keepalive, 0)
+					assert.strictEqual(client.keepalive, 1)
+					assert.strictEqual(client.keepaliveManager.keepalive, 1000)
 					assert.strictEqual(client.options.keepalive, 0)
-					// keepalive disabled means no manager at all, so no pings
-					assert.isNotOk(client.keepaliveManager)
 				} catch (err) {
 					return finish(err as Error)
 				}
-				finish()
 			})
 
 			// a test that times out never reaches `finish`, and would otherwise
@@ -3031,6 +3037,39 @@ describe('MQTT 5.0', () => {
 			})
 		},
 	)
+
+	it('should keep the configured keepalive on a Server Keep Alive of 0', function _test(t, done) {
+		const server2 = new MqttServer((serverClient) => {
+			serverClient.on('connect', () => {
+				serverClient.connack({
+					reasonCode: 0,
+					properties: { serverKeepAlive: 0 },
+				})
+			})
+		}).listen(0)
+
+		const client = mqtt.connect({
+			host: 'localhost',
+			port: (server2.address() as AddressInfo).port,
+			protocolVersion: 5,
+			keepalive: 30,
+			reconnectPeriod: 0,
+		})
+		t.after(() => {
+			client.end(true)
+			server2.close()
+		})
+		client.on('error', (error) => done(error))
+		client.on('connect', () => {
+			try {
+				assert.strictEqual(client.keepalive, 30)
+				assert.strictEqual(client.keepaliveManager.keepalive, 30000)
+			} catch (err) {
+				return done(err as Error)
+			}
+			done()
+		})
+	})
 
 	it(
 		'should reconnect after receiving a packet over the configured maximum size',
