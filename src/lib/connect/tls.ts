@@ -34,12 +34,16 @@ const buildStream: StreamBuilder = (client, opts) => {
 
 	opts.rejectUnauthorized = opts.rejectUnauthorized !== false
 
-	delete opts.path
+	// mqtts+unix: tls.connect uses path over host and port, as tcp.ts does
+	if (!opts.unixSocket) {
+		delete opts.path
+	}
 
 	debug(
-		'port %d host %s rejectUnauthorized %b',
+		'port %d host %s path %s rejectUnauthorized %b',
 		opts.port,
 		opts.host,
+		opts.path,
 		opts.rejectUnauthorized,
 	)
 
