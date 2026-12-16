@@ -1704,7 +1704,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// validate topics
 		const invalidTopic = validations.validateTopics(topicsList)
 		if (invalidTopic !== null) {
-			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			setImmediate(callback, new Error(`Invalid topic '${invalidTopic}'`))
 			return this
 		}
 
@@ -2017,7 +2017,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		const invalidTopic = validations.validateTopics(topic)
 		if (invalidTopic !== null) {
-			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			setImmediate(callback, new Error(`Invalid topic '${invalidTopic}'`))
 			return this
 		}
 
