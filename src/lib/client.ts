@@ -2210,6 +2210,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// a forced end destroys the stream without a DISCONNECT
+		const overlong =
+			!force &&
+			this._overlongPropertyError(
+				'Disconnect',
+				(opts as Partial<IDisconnectPacket>)?.properties,
+			)
+		if (overlong) {
+			this.log('end :: refused, %s', overlong.message)
+			setImmediate(cb, overlong)
+			return this
+		}
+
 		this._clearReconnect()
 
 		this.disconnecting = true
@@ -2687,8 +2700,28 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		return (
 			overlongProperty(packet.properties, 'properties') ||
-			overlongProperty(packet.will?.properties, 'will.properties')
+			overlongProperty(packet.will?.properties, 'will.properties') ||
+			// the AUTH packet `connect()` writes right after this CONNECT
+			(packet.properties?.authenticationMethod
+				? overlongProperty(
+						this.options.authPacket?.properties,
+						'authPacket.properties',
+					)
+				: undefined)
 		)
+	}
+
+	/** The error for an AUTH or DISCONNECT with an MQTT 5 property that `isOverlong`. */
+	private _overlongPropertyError(
+		packet: 'Auth' | 'Disconnect',
+		properties: Record<string, any> | undefined,
+	): Error | undefined {
+		// 3.1 and 3.1.1 have no AUTH and do not encode DISCONNECT properties
+		const overlong =
+			this.options.protocolVersion === 5
+				? overlongProperty(properties, 'properties')
+				: undefined
+		return overlong ? overlongError(packet, overlong) : undefined
 	}
 
 	/** Name of the first topic or MQTT 5 property that `isOverlong`. */
