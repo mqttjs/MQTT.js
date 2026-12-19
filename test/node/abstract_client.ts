@@ -77,6 +77,18 @@ export default function abstractTest(server, config, ports) {
 		return instance
 	}
 
+	async function listenOnTestBroker() {
+		const broker = serverBuilder(config.protocol)
+		const listening = once(broker, 'listening')
+		broker.listen(0)
+		await listening
+		const address = broker.address()
+		if (address === null || typeof address === 'string') {
+			throw new Error('Expected the broker to listen on a TCP port')
+		}
+		return { broker, port: address.port }
+	}
+
 	/**
 	 * Assertions in the tests below run inside client and server event
 	 * handlers, outside the test's own stack: a throw there would never reach
@@ -1579,30 +1591,21 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
-		it('wait QoS 1 publish messages', function _test(t, done) {
-			const client = connect()
-			let messageReceived = false
-
-			client.on('connect', () => {
-				client.subscribe('test')
-				client.publish('test', 'test', { qos: 1 }, () => {
-					client.end(false, () => {
-						assert.strictEqual(messageReceived, true)
-						done()
-					})
-				})
-				client.on('message', () => {
-					messageReceived = true
-				})
+		it('wait QoS 1 publish messages', { timeout: 5000 }, async () => {
+			const { broker, port } = await listenOnTestBroker()
+			broker.once('client', (peer) => {
+				peer.once('publish', (packet) => peer.publish(packet))
 			})
 
-			server.once('client', (serverClient) => {
-				serverClient.on('subscribe', () => {
-					serverClient.on('publish', (packet) => {
-						serverClient.publish(packet)
-					})
-				})
-			})
+			const client = connect({ port })
+			await once(client, 'connect')
+			await client.subscribeAsync('test')
+			// PUBACK and the echoed message can arrive in either order.
+			await Promise.all([
+				once(client, 'message'),
+				client.publishAsync('test', 'test', { qos: 1 }),
+			])
+			await client.endAsync()
 		})
 
 		it('does not wait acks when force-closing', function _test(t, done) {
@@ -1684,27 +1687,27 @@ export default function abstractTest(server, config, ports) {
 			}
 		})
 
-		it('should publish a message (retain, offline)', function _test(t, done) {
-			const client = connect({ queueQoSZero: true })
-			const payload = 'test'
-			const topic = 'test'
-			let called = false
+		it(
+			'should publish a message (retain, offline)',
+			{ timeout: 5000 },
+			async () => {
+				const { broker, port } = await listenOnTestBroker()
+				const received = once(broker, 'client').then(([peer]) =>
+					once(peer, 'publish'),
+				)
+				const client = connect({ port, queueQoSZero: true })
+				const [[packet]] = await Promise.all([
+					received,
+					client.publishAsync('test', 'test', { retain: true }),
+				])
 
-			client.publish(topic, payload, { retain: true }, () => {
-				called = true
-			})
-
-			server.once('client', (serverClient) => {
-				serverClient.once('publish', (packet) => {
-					assert.strictEqual(packet.topic, topic)
-					assert.strictEqual(packet.payload.toString(), payload)
-					assert.strictEqual(packet.qos, 0)
-					assert.strictEqual(packet.retain, true)
-					assert.strictEqual(called, true)
-					client.end(true, done)
-				})
-			})
-		})
+				assert.strictEqual(packet.topic, 'test')
+				assert.strictEqual(packet.payload.toString(), 'test')
+				assert.strictEqual(packet.qos, 0)
+				assert.strictEqual(packet.retain, true)
+				await client.endAsync(true)
+			},
+		)
 
 		it('should emit a packetsend event', function _test(t, done) {
 			const client = connect()
@@ -2095,60 +2098,13 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
-		function testQosHandleMessage(qos, done) {
-			teardownHelper.add({ executeOnce: true, order: 1 }, () => {
-				if (clock) {
-					clock.restore()
-				}
-			})
-
-			const clock = sinon.useFakeTimers({
-				...fakeTimersOptions,
-				toFake: ['setTimeout'],
-			})
-
-			const client = connect()
-
-			let messageEventCount = 0
-			let handleMessageCount = 0
-
-			client.handleMessage = (packet, callback) => {
-				setTimeout(() => {
-					handleMessageCount++
-					// next message event should not emit until handleMessage completes
-					assert.strictEqual(handleMessageCount, messageEventCount)
-					if (handleMessageCount === 10) {
-						setTimeout(() => {
-							client.end(true, done)
-						}, 10)
-
-						clock.tick(10)
-					}
-					callback()
-				}, 10)
-
-				clock.tick(10)
-			}
-
-			client.on('message', (topic, message, packet) => {
-				messageEventCount++
-			})
-
-			client.on('connect', () => {
-				client.subscribe('test')
-			})
-
-			server.once('client', (serverClient) => {
-				serverClient.on('offline', () => {
-					client.end(true, () => {
-						done('error went offline... didnt see this happen')
-					})
-				})
-
-				serverClient.on('subscribe', () => {
+		async function testQosHandleMessage(qos: QoS) {
+			const { broker, port } = await listenOnTestBroker()
+			broker.once('client', (peer) => {
+				peer.once('subscribe', () => {
 					for (let i = 0; i < 10; i++) {
-						serverClient.publish({
-							messageId: i,
+						peer.publish({
+							messageId: i + 1,
 							topic: 'test',
 							payload: `test${i}`,
 							qos,
@@ -2156,13 +2112,50 @@ export default function abstractTest(server, config, ports) {
 					}
 				})
 			})
+
+			const client = connect({ port })
+			let messageEventCount = 0
+			let handleMessageCount = 0
+			client.on('message', () => {
+				messageEventCount++
+			})
+
+			const handled = new Promise<void>((resolve, reject) => {
+				client.once('error', reject)
+				client.handleMessage = (_packet, callback) => {
+					// Defer completion without replacing timers used by the client.
+					setImmediate(() => {
+						try {
+							handleMessageCount++
+							assert.strictEqual(
+								handleMessageCount,
+								messageEventCount,
+							)
+							callback()
+							if (handleMessageCount === 10) resolve()
+						} catch (err) {
+							reject(err)
+						}
+					})
+				}
+			})
+
+			await Promise.all([
+				handled,
+				once(client, 'connect').then(() =>
+					client.subscribeAsync('test'),
+				),
+			])
+			await client.endAsync(true)
 		}
 
-		const qosTests = [0, 1, 2]
+		const qosTests = [0, 1, 2] as const
 		qosTests.forEach((qos) => {
-			it(`should publish 10 QoS ${qos} and receive them only when \`handleMessage\` finishes`, function _test(t, done) {
-				testQosHandleMessage(qos, done)
-			})
+			it(
+				`should publish 10 QoS ${qos} and receive them only when \`handleMessage\` finishes`,
+				{ timeout: 5000 },
+				() => testQosHandleMessage(qos),
+			)
 		})
 
 		it('should not send a `puback` if the execution of `handleMessage` fails for messages with QoS `1`', function _test(t, done) {
