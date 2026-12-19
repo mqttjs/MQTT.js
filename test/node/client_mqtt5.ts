@@ -333,6 +333,83 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
+		'automatic topicAlias is picked when a QoS 1/2 publish is written, with an outgoing store that calls back later',
+		{
+			timeout: 15000,
+		},
+		function _test(t, done) {
+			// a persistent store calls back from `put` on a later tick
+			class LaterStore extends mqtt.Store {
+				put(packet, cb) {
+					setImmediate(() => super.put(packet, cb))
+					return this
+				}
+			}
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND103,
+				protocolVersion: 5,
+				autoAssignTopicAlias: true,
+				outgoingStore: new LaterStore(),
+			})
+
+			// resolves aliases the way a broker does (MQTT 5 3.3.4)
+			const aliases = new Map<number, string>()
+			const delivered: string[] = []
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.connack({
+						reasonCode: 0,
+						properties: {
+							topicAliasMaximum: 1,
+						},
+					})
+				})
+				serverClient.on('publish', (packet) => {
+					const alias = packet.properties?.topicAlias
+					if (packet.topic) {
+						aliases.set(alias, packet.topic)
+					}
+					delivered.push(
+						`${packet.payload} -> ${packet.topic || aliases.get(alias)}`,
+					)
+					if (packet.qos === 1) {
+						serverClient.puback({ messageId: packet.messageId })
+					}
+					if (delivered.length === 3) {
+						let err: Error | undefined
+						try {
+							// QoS 0 can reach the broker before an earlier QoS 1,
+							// but each message must reach its own topic
+							assert.deepStrictEqual(delivered.sort(), [
+								'b qos 0 -> b',
+								'b qos 1 -> b',
+								'first a -> a',
+							])
+						} catch (e) {
+							err = e
+						}
+						client.end(true, (err1) => {
+							server2.close((err2) => {
+								done(err || err1 || err2)
+							})
+						})
+					}
+				})
+			}).listen(ports.PORTAND103)
+
+			client.on('connect', () => {
+				// registers alias 1 for 'a'
+				client.publish('a', 'first a')
+				// written once the store calls back, takes its alias then
+				client.publish('b', 'b qos 1', { qos: 1 })
+				// written now: must not use an alias the broker does not have
+				client.publish('b', 'b qos 0')
+			})
+		},
+	)
+
+	it(
 		'topicAlias should be removed and topic restored on resend',
 		{
 			timeout: 15000,
