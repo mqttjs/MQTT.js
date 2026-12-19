@@ -1637,77 +1637,35 @@ export default function abstractTest(server, config, ports) {
 		beforeEach(beforeEachExec)
 		after(afterExec)
 
-		it('should publish a message (offline)', function _test(t, done) {
-			const client = connect()
-			const payload = 'test'
-			const topic = 'test'
-			// don't wait on connect to send publish
-			client.publish(topic, payload)
+		const publishCases = [
+			{ name: 'offline', waitForConnect: false, retain: false },
+			{ name: 'online', waitForConnect: true, retain: false },
+			{ name: 'retain, offline', waitForConnect: false, retain: true },
+		]
+		for (const { name, waitForConnect, retain } of publishCases) {
+			it(
+				`should publish a message (${name})`,
+				{ timeout: 5000 },
+				async () => {
+					const { broker, port } = await listenOnTestBroker()
+					const received = once(broker, 'client').then(([peer]) =>
+						once(peer, 'publish'),
+					)
+					const client = connect({ port, queueQoSZero: true })
+					if (waitForConnect) await once(client, 'connect')
+					const [[packet]] = await Promise.all([
+						received,
+						client.publishAsync('test', 'test', { retain }),
+					])
 
-			server.on('client', onClient)
-
-			function onClient(serverClient) {
-				serverClient.once('connect', () => {
-					server.removeListener('client', onClient)
-				})
-
-				serverClient.once('publish', (packet) => {
-					assert.strictEqual(packet.topic, topic)
-					assert.strictEqual(packet.payload.toString(), payload)
+					assert.strictEqual(packet.topic, 'test')
+					assert.strictEqual(packet.payload.toString(), 'test')
 					assert.strictEqual(packet.qos, 0)
-					assert.strictEqual(packet.retain, false)
-					client.end(true, done)
-				})
-			}
-		})
-
-		it('should publish a message (online)', function _test(t, done) {
-			const client = connect()
-			const payload = 'test'
-			const topic = 'test'
-			// block on connect before sending publish
-			client.on('connect', () => {
-				client.publish(topic, payload)
-			})
-
-			server.on('client', onClient)
-
-			function onClient(serverClient) {
-				serverClient.once('connect', () => {
-					server.removeListener('client', onClient)
-				})
-
-				serverClient.once('publish', (packet) => {
-					assert.strictEqual(packet.topic, topic)
-					assert.strictEqual(packet.payload.toString(), payload)
-					assert.strictEqual(packet.qos, 0)
-					assert.strictEqual(packet.retain, false)
-					client.end(true, done)
-				})
-			}
-		})
-
-		it(
-			'should publish a message (retain, offline)',
-			{ timeout: 5000 },
-			async () => {
-				const { broker, port } = await listenOnTestBroker()
-				const received = once(broker, 'client').then(([peer]) =>
-					once(peer, 'publish'),
-				)
-				const client = connect({ port, queueQoSZero: true })
-				const [[packet]] = await Promise.all([
-					received,
-					client.publishAsync('test', 'test', { retain: true }),
-				])
-
-				assert.strictEqual(packet.topic, 'test')
-				assert.strictEqual(packet.payload.toString(), 'test')
-				assert.strictEqual(packet.qos, 0)
-				assert.strictEqual(packet.retain, true)
-				await client.endAsync(true)
-			},
-		)
+					assert.strictEqual(packet.retain, retain)
+					await client.endAsync(true)
+				},
+			)
+		}
 
 		it('should emit a packetsend event', function _test(t, done) {
 			const client = connect()
@@ -2056,47 +2014,30 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
-		it('should publish 10 QoS 2 and receive them', function _test(t, done) {
-			const client = connect()
-			let countSent = 0
-			let countReceived = 0
-
-			function publishNext() {
-				client.publish('test', 'test', { qos: 2 }, (err) => {
-					assert.ifError(err)
-					countSent++
+		it(
+			'should publish 10 QoS 2 and receive them',
+			{ timeout: 5000 },
+			async () => {
+				const { broker, port } = await listenOnTestBroker()
+				broker.once('client', (peer) => {
+					peer.on('publish', (packet) => peer.publish({ ...packet }))
 				})
-			}
 
-			client.on('connect', () => {
-				client.subscribe('test', (err) => {
-					assert.ifError(err)
-					publishNext()
-				})
-			})
-
-			client.on('message', () => {
-				countReceived++
-				if (countSent >= 10 && countReceived >= 10) {
-					client.end(done)
-				} else {
-					publishNext()
+				const client = connect({ port })
+				await once(client, 'connect')
+				await client.subscribeAsync('test')
+				for (let i = 0; i < 10; i++) {
+					const payload = `message-${i}`
+					const [[topic, echoed]] = await Promise.all([
+						once(client, 'message'),
+						client.publishAsync('test', payload, { qos: 2 }),
+					])
+					assert.strictEqual(topic, 'test')
+					assert.strictEqual(echoed.toString(), payload)
 				}
-			})
-
-			server.once('client', (serverClient) => {
-				serverClient.on('offline', () => {
-					client.end()
-					done('error went offline... didnt see this happen')
-				})
-
-				serverClient.on('subscribe', () => {
-					serverClient.on('publish', (packet) => {
-						serverClient.publish(packet)
-					})
-				})
-			})
-		})
+				await client.endAsync()
+			},
+		)
 
 		async function testQosHandleMessage(qos: QoS) {
 			const { broker, port } = await listenOnTestBroker()
