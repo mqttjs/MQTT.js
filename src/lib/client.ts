@@ -2546,6 +2546,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		packet: Packet,
 		cb: DoneCallback,
 		cbStorePut: DoneCallback,
+		aliasOnWrite: boolean,
 	) {
 		this.log(
 			'storeAndSend :: store packet with cmd %s to outgoingStore',
@@ -2572,6 +2573,15 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err2)
 			}
 			cbStorePut()
+			// the Topic Alias is taken when the packet is written, see `_sendPacket`
+			const err3 =
+				aliasOnWrite &&
+				(this._checkOutgoingPublish(packet) ||
+					this._applyTopicAlias(packet))
+			if (err3) {
+				this._failPublish(packet as IPublishPacket, err3, cb)
+				return
+			}
 			this._writePacket(packet, cb)
 		})
 	}
@@ -2863,9 +2873,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		cbStorePut = cbStorePut || this.noop
 		cb = cb || this.noop
 
+		// A QoS 1/2 PUBLISH is written once `outgoingStore.put` calls back, which
+		// can be later, so `_storeAndSend` picks its automatic Topic Alias then.
+		// Picked now, a packet written before it could use a mapping the server
+		// does not have yet (MQTT 5 3.3.2.3.4).
+		const aliasOnWrite =
+			!!this.topicAliasSend &&
+			(this.options.autoAssignTopicAlias ||
+				this.options.autoUseTopicAlias) &&
+			this.connected &&
+			!noStore &&
+			packet.cmd === 'publish' &&
+			packet.qos > 0 &&
+			!packet.properties?.topicAlias
 		// check the limits first: a refused packet must not register an alias
 		const err =
-			this._checkOutgoingPublish(packet) || this._applyTopicAlias(packet)
+			this._checkOutgoingPublish(packet) ||
+			(aliasOnWrite ? undefined : this._applyTopicAlias(packet))
 		if (err) {
 			this._failPublish(packet as IPublishPacket, err, cb)
 			return
@@ -2899,7 +2923,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			case 'publish':
 				break
 			case 'pubrel':
-				this._storeAndSend(packet, cb, cbStorePut)
+				this._storeAndSend(packet, cb, cbStorePut, false)
 				return
 			default:
 				this._writePacket(packet, cb)
@@ -2909,7 +2933,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		switch (packet.qos) {
 			case 2:
 			case 1:
-				this._storeAndSend(packet, cb, cbStorePut)
+				this._storeAndSend(packet, cb, cbStorePut, aliasOnWrite)
 				break
 			/**
 			 * no need of case here since it will be caught by default
