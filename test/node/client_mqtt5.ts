@@ -4177,6 +4177,24 @@ describe('MQTT 5.0', () => {
 		})
 	})
 
+	it('sends user properties on unsubscribe', async function _test(t) {
+		const client = mqtt.connect({ ...config, host: 'localhost' })
+		t.after(async () => {
+			await client.endAsync(true)
+		})
+		const userProperties = { reason: 'finished' }
+		let received
+		server.once('client', (serverClient) => {
+			serverClient.once('unsubscribe', (packet) => {
+				received = packet.properties?.userProperties
+			})
+		})
+		await client.unsubscribeAsync('test', {
+			properties: { userProperties },
+		})
+		assert.deepEqual(received, userProperties)
+	})
+
 	// An UNSUBACK code of 0x80 or more is a failure (MQTT 5 3.11.3)
 	it('unsuback handling error codes', async function _test(t) {
 		const codes: Record<string, number> = { denied: 0x87, gone: 0x11 }
