@@ -4178,7 +4178,11 @@ describe('MQTT 5.0', () => {
 	})
 
 	it('sends user properties on unsubscribe', async function _test(t) {
-		const client = mqtt.connect({ ...config, host: 'localhost' })
+		const client = mqtt.connect({
+			protocolVersion: 5,
+			port: config.port,
+			host: 'localhost',
+		})
 		t.after(async () => {
 			await client.endAsync(true)
 		})
