@@ -19,8 +19,10 @@ function connect(opts: IClientOptions): TLSSocket {
 			timeout: opts.socksTimeout,
 		})
 
+		// Keep host: with no servername (IP broker) Node checks the cert against 'localhost'
 		return tlsConnect({
 			...rest,
+			host,
 			socket,
 		} as ConnectionOptions)
 	}
