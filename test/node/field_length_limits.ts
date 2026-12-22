@@ -618,6 +618,37 @@ describe('field length limits', () => {
 	)
 
 	it(
+		'refuses an end() before the CONNACK with a property over 65535 bytes while a subscribe is in flight',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			try {
+				const subscribed = callbackError((cb) =>
+					client.subscribe('t', cb),
+				)
+				const err = await callbackError((cb) =>
+					client.end({ properties: { reasonString: overlong } }, cb),
+				)
+				assert.strictEqual(
+					err?.message,
+					'Disconnect refused: properties.reasonString must not exceed 65535 bytes',
+				)
+				assert.notExists(await subscribed)
+				assert.isTrue(client.connected)
+				assert.deepEqual(received, ['connect 0', 'subscribe 1'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	it(
 		'connects with an overlong authPacket that is never sent, as no Authentication Method is set',
 		{ timeout: 5000 },
 		async () => {
