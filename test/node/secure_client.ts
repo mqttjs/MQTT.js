@@ -2,6 +2,7 @@ import path from 'path'
 import fs from 'fs'
 import dns from 'dns'
 import net from 'net'
+import os from 'os'
 import { pipeline } from 'stream'
 import { assert } from 'chai'
 import { describe, it, after, afterEach } from 'node:test'
@@ -442,6 +443,71 @@ describe('MqttSecureClient', () => {
 				},
 				done,
 			)
+		})
+
+		it('should connect to the unix socket of mqtts+unix', function _test(t, done) {
+			const socketPath =
+				process.platform === 'win32'
+					? `\\\\.\\pipe\\mqttjs-tls-${process.pid}`
+					: path.join(os.tmpdir(), `mqttjs-tls-${process.pid}.sock`)
+			if (process.platform !== 'win32') {
+				fs.rmSync(socketPath, { force: true })
+			}
+			let servedByUnixServer = false
+			const unixServer = new MqttSecureServer(
+				{
+					key: fs.readFileSync(KEY),
+					cert: fs.readFileSync(CERT),
+				},
+				(serverClient) => {
+					serverClient.on('connect', () => {
+						servedByUnixServer = true
+						serverClient.connack({ returnCode: 0 })
+					})
+				},
+			)
+			const finish = (err?: Error) => {
+				unixServer.close(() => done(err))
+			}
+			unixServer.listen(socketPath, () => {
+				const client = mqtt.connect({
+					protocol: 'mqtts+unix',
+					path: socketPath,
+					rejectUnauthorized: false,
+					reconnectPeriod: 0,
+				})
+
+				client.once('error', (err) => {
+					client.end(true, () => finish(err))
+				})
+
+				client.once('connect', () => {
+					assert.isTrue(
+						servedByUnixServer,
+						'CONNACK not from the socket',
+					)
+					client.end((err) => finish(err))
+				})
+			})
+		})
+
+		it('should drop a websocket path when servers switches to mqtts', function _test(t, done) {
+			// connect() keeps `path` for ws, then `servers` connects over mqtts
+			const client = mqtt.connect({
+				protocol: 'wss',
+				path: '/mqtt',
+				servers: [{ protocol: 'mqtts', host: 'localhost', port }],
+				rejectUnauthorized: false,
+				reconnectPeriod: 0,
+			} as IClientOptions)
+
+			client.once('error', (err) => {
+				client.end(true, () => done(err))
+			})
+
+			client.once('connect', () => {
+				client.end((err) => done(err))
+			})
 		})
 
 		it('should validate the certificate against an explicit servername', function _test(t, done) {
