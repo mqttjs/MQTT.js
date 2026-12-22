@@ -12,17 +12,21 @@ import mqtt, { UniqueMessageIdProvider, type MqttClient } from '../../src'
 import TopicAliasSend from '../../src/lib/topic-alias-send'
 
 /**
- * A scripted MQTT 5 server that answers CONNECT with `properties` and records
- * every PUBLISH it receives.
+ * A scripted MQTT 5 server that answers CONNECT with `properties` (a later
+ * connection with `next`, if given) and records every PUBLISH it receives.
  */
-async function startServer(properties: IConnackPacket['properties']) {
+async function startServer(
+	properties: IConnackPacket['properties'],
+	next = properties,
+) {
+	let connections = 0
 	const publishes: IPublishPacket[] = []
 	const server = new MqttServer((serverClient) => {
 		serverClient.on('connect', () => {
 			serverClient.connack({
 				reasonCode: 0,
 				sessionPresent: false,
-				properties,
+				properties: connections++ ? next : properties,
 			})
 		})
 		serverClient.on('publish', (packet: IPublishPacket) => {
@@ -603,8 +607,10 @@ describe('MQTT 5.0 outgoing PUBLISH limits from CONNACK', () => {
 
 /** A persistent store: `put` calls back on a later tick. */
 class LaterStore extends mqtt.Store {
+	delay = 20
+
 	put(packet: mqtt.Packet, cb: mqtt.DoneCallback) {
-		setTimeout(() => super.put(packet, cb), 20)
+		setTimeout(() => super.put(packet, cb), this.delay)
 		return this
 	}
 }
@@ -629,8 +635,9 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 			client: MqttClient,
 			publishes: IPublishPacket[],
 		) => Promise<void>,
+		next = properties,
 	) {
-		const { server, port, publishes } = await startServer(properties)
+		const { server, port, publishes } = await startServer(properties, next)
 		const client = mqtt.connect({
 			port,
 			protocolVersion: 5,
@@ -846,6 +853,7 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 					sent.push(
 						// alias 1 still means `y` to the old connection
 						publish(client, 'y', 'm2', { qos: 1 }),
+						publish(client, 'y', 'q0', { qos: 0 }),
 						publish(client, 'z', 'm3', {
 							qos: 1,
 							properties: { topicAlias: 1 },
@@ -859,19 +867,92 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 					// a lost connection may fail the callback of `m1`, not its delivery
 					await Promise.all(sent)
 					await publish(client, 'last', 'm5', { qos: 1 })
-					// no aliases on the wire: each publish is replayed with its topic
+					// a replayed publish can arrive twice
 					assert.sameMembers(
 						[...new Set(delivered(publishes))],
 						[
 							'm0 -> y',
 							'm1 -> x',
 							'm2 -> y',
+							'q0 -> y',
 							'm3 -> z',
 							'm4 -> z',
 							'm5 -> last',
 						],
 					)
 				},
+			),
+	)
+
+	/** Publishes with the alias of a connection that is gone when `put` calls back. */
+	async function publishAcrossReconnect(client: MqttClient, topic: string) {
+		const store = client.outgoingStore as LaterStore
+		store.delay = 200
+		const opts = { qos: 1, properties: { topicAlias: 1 } } as const
+		const sent = [
+			publish(client, topic, 'm1', opts),
+			publish(client, '', 'm2', opts),
+		]
+		const reconnected = connected(client)
+		client.stream.destroy()
+		await reconnected
+		return Promise.all(sent)
+	}
+
+	for (const [name, next] of [
+		['without Topic Alias', {}],
+		['with Topic Alias', { topicAliasMaximum: 1 }],
+	] as const) {
+		it(
+			`sends a publish stored across a reconnect with its topic, to a server ${name}`,
+			testOptions,
+			() =>
+				run(
+					{ reconnectPeriod: 20 },
+					{ topicAliasMaximum: 1 },
+					async (client, publishes) => {
+						assert.deepEqual(
+							(await publishAcrossReconnect(client, 'x')).filter(
+								Boolean,
+							),
+							[],
+						)
+						assert.deepEqual(
+							publishes.map((p) => [
+								p.topic,
+								p.properties?.topicAlias,
+								p.dup,
+							]),
+							[
+								['x', undefined, false],
+								['x', undefined, false],
+							],
+						)
+					},
+					next,
+				),
+		)
+	}
+
+	it(
+		'checks a publish stored across a reconnect against the new size limit',
+		testOptions,
+		() =>
+			run(
+				{ reconnectPeriod: 20 },
+				{ topicAliasMaximum: 1 },
+				async (client, publishes) => {
+					const errors = await publishAcrossReconnect(
+						client,
+						'x'.repeat(50),
+					)
+					for (const err of errors) {
+						assert.match(err?.message, /packet size \d+ exceeds/)
+					}
+					assert.deepEqual(publishes, [])
+					assert.deepEqual(client.outgoing, {})
+				},
+				{ maximumPacketSize: 40 },
 			),
 	)
 

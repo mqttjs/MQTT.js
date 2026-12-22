@@ -2632,12 +2632,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err)
 			}
 		}
+		const aliases = this.topicAliasSend
 		this.outgoingStore.put(storePacket, (err2) => {
 			if (err2) {
-				this.topicAliasSend?.release(packet as IPublishPacket)
+				aliases?.release(packet as IPublishPacket)
 				return cb && cb(err2)
 			}
 			cbStorePut()
+			if (packet.cmd === 'publish' && this.topicAliasSend !== aliases) {
+				// a mapping ends with its connection (MQTT 5 3.3.2.3.4): send the
+				// stored topic, without the alias
+				const { topic, properties } = storePacket as IPublishPacket
+				packet = { ...packet, topic, properties }
+				checkSizeAtWrite = true
+			}
 			// the server gets the packet now: check the size its automatic alias
 			// gives it, then register the alias
 			const refused =
@@ -2645,7 +2653,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					this._checkPacketSize(packet as IPublishPacket)) ||
 				this._applyTopicAlias(packet)
 			// after the mapping is registered, so the alias always resolves
-			this.topicAliasSend?.release(packet as IPublishPacket)
+			aliases?.release(packet as IPublishPacket)
 			if (refused) {
 				this._failPublish(packet as IPublishPacket, refused, cb)
 				return
