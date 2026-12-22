@@ -385,7 +385,9 @@ is ignored.
 
 You can also specify a `servers` options with content: `[{ host:
 'localhost', port: 1883 }, ... ]`, in that case that array is iterated
-at every connect.
+at every connect. Each entry can also set `protocol` and its own `path`
+(used by `ws`, `wss`, `wx`, `wxs` and unix sockets); an entry without a `path`
+uses the one from the URL or options.
 
 For all MQTT-related options, see the [Client](#client)
 constructor.
@@ -429,7 +431,7 @@ The arguments are:
 - `options` is the client connection options (see: the [connect packet](https://github.com/mcollina/mqtt-packet#connect)). Defaults:
   - `wsOptions`: is the WebSocket connection options. Default is `{}`.
     It's specific for WebSockets. For possible options have a look at: <https://github.com/websockets/ws/blob/master/doc/ws.md>.
-  - `keepalive`: `60` seconds, set to `0` to disable
+  - `keepalive`: `60` seconds, set to `0` to disable (see [`client.keepalive`](#keepalive) for the MQTT 5 broker override)
   - `reschedulePings`: reschedule ping messages after sending packets (default `true`)
   - `clientId`: `'mqttjs_' + Math.random().toString(16).substr(2, 8)`
   - `protocolId`: `'MQTT'`
@@ -671,7 +673,7 @@ Subscribe to a topic or topics
   MQTT `topic` wildcard characters are supported (`+` - for single level and `#` - for multi level)
 - `options` is the options to subscribe with, including:
   - `qos` QoS subscription level, default 0
-  - `nl` No Local MQTT 5.0 flag (If the value is true, Application Messages MUST NOT be forwarded to a connection with a ClientID equal to the ClientID of the publishing connection)
+  - `nl` No Local MQTT 5.0 flag (If the value is true, Application Messages MUST NOT be forwarded to a connection with a ClientID equal to the ClientID of the publishing connection). MQTT 5.0 rejects this flag on shared subscriptions (filters beginning with `$share/`).
   - `rap` Retain as Published MQTT 5.0 flag (If true, Application Messages forwarded using this subscription keep the RETAIN flag they were published with. If false, Application Messages forwarded using this subscription have the RETAIN flag set to 0.)
   - `rh` Retain Handling MQTT 5.0 (This option specifies whether retained messages are sent when the subscription is established.)
   - `properties`: `object`
@@ -790,9 +792,11 @@ broker sent in the CONNACK that opened the current connection when there is one,
 the configured `keepalive` option otherwise, so while the client is not connected
 it is always the configured value.
 
-Three cases make the broker value irrelevant:
+The broker value is used even with `keepalive: 0` (MQTT-3.2.2-21): the broker
+closes a connection that stays silent for one and a half times that value.
 
-- `keepalive: 0` disables keepalive, and a broker cannot turn it back on.
+Two cases make the broker value irrelevant:
+
 - a `Server Keep Alive` of `0` is the broker declining to set one, so the
   configured `keepalive` stays in use.
 - a refused CONNACK opens no connection to keep alive, so its `Server Keep Alive`

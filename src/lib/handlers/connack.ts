@@ -108,7 +108,7 @@ const handleConnack = (
 		pump?.discardParsedPackets()
 		// a refusal keeps its `reconnectOnConnackError` gate, as below
 		if (rc > 0 && !options.reconnectOnConnackError) {
-			client['reconnectSuppressed'] = true
+			client['_stopReconnecting']()
 		}
 		client['_cleanUp'](true)
 		client.emit('error', propertyError)
@@ -170,7 +170,11 @@ const handleConnack = (
 		// it is armed below instead, after the `error`, so that applications
 		// that already set `reconnectOnConnackError` keep seeing `error`,
 		// `offline`, `close` in that order.
-		client['reconnectSuppressed'] = true
+		if (options.reconnectOnConnackError) {
+			client['reconnectSuppressed'] = true
+		} else {
+			client['_stopReconnecting']()
+		}
 		client['_cleanUp'](true)
 		try {
 			client.emit('error', err)

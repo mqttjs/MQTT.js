@@ -11,6 +11,7 @@ import mqttPacket, {
 } from 'mqtt-packet'
 import mqtt, { type ErrorWithReasonCode } from '../../src'
 import { EventEmitter } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import handlePacket from '../../src/lib/handlers'
 
 const ports = getPorts(1)
@@ -29,8 +30,6 @@ describe('MQTT 5.0', () => {
 		if (server.listening) {
 			server.close()
 		}
-
-		process.exit(0)
 	})
 
 	abstractClientTests(server, config, ports)
@@ -1670,6 +1669,76 @@ describe('MQTT 5.0', () => {
 		},
 	)
 
+	it('should refuse No Local on a shared subscription and send no SUBSCRIBE', async () => {
+		// [MQTT-3.8.3-4]: No Local on a Shared Subscription is a Protocol
+		// Error, so the broker would close the connection
+		const client = mqtt.connect({
+			host: 'localhost',
+			port: ports.PORTAND115,
+			protocolVersion: 5,
+			reconnectPeriod: 1000,
+		})
+		await new Promise((resolve) => {
+			client.once('connect', resolve)
+		})
+		const sent: string[][] = []
+		client.on('packetsend', (packet) => {
+			if (packet.cmd === 'subscribe') {
+				sent.push(packet.subscriptions.map((sub) => sub.topic))
+			}
+		})
+		const subscribeError = (
+			topic: string | mqtt.ISubscriptionMap,
+			opts?: mqtt.IClientSubscribeOptions,
+		) =>
+			client.subscribeAsync(topic, opts).then(
+				() => null,
+				(err: Error) => err,
+			)
+
+		try {
+			const err1 = await subscribeError('$share/group/a', {
+				qos: 1,
+				nl: true,
+			})
+			assert.strictEqual(
+				err1?.message,
+				'No Local is not allowed on shared subscription $share/group/a',
+			)
+			const err2 = await subscribeError({
+				b: { qos: 0, nl: true },
+				'$share/group/c': { qos: 0, nl: true },
+			})
+			assert.strictEqual(
+				err2?.message,
+				'No Local is not allowed on shared subscription $share/group/c',
+			)
+			const err3 = await subscribeError(
+				// an undefined map entry falls back to the shared options
+				{ '$share/group/d': undefined },
+				{ qos: 1, nl: true },
+			)
+			assert.strictEqual(
+				err3?.message,
+				'No Local is not allowed on shared subscription $share/group/d',
+			)
+			assert.deepEqual(sent, [], 'a SUBSCRIBE was sent')
+			assert.deepEqual(client['_resubscribeTopics'], {})
+
+			// No Local stays allowed on a non-shared subscription, and a
+			// shared subscription without it is still sent
+			assert.isNull(
+				await subscribeError({
+					b: { qos: 0, nl: true },
+					'$share/group/c': { qos: 0, nl: false },
+				}),
+			)
+			assert.deepEqual(sent, [['b', '$share/group/c']])
+		} finally {
+			await client.endAsync(true)
+		}
+	})
+
 	it(
 		'auth packet',
 		{
@@ -3005,7 +3074,7 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
-		'should not let the broker re-enable a disabled keepalive',
+		'should use the Server Keep Alive when keepalive is disabled',
 		{
 			timeout: 15000,
 		},
@@ -3026,8 +3095,12 @@ describe('MQTT 5.0', () => {
 				serverClient.on('connect', () => {
 					serverClient.connack({
 						reasonCode: 0,
-						properties: { serverKeepAlive: 16 },
+						properties: { serverKeepAlive: 1 },
 					})
+				})
+				serverClient.on('pingreq', () => {
+					serverClient.pingresp()
+					finish()
 				})
 			}).listen(ports.PORTAND335)
 
@@ -3041,16 +3114,17 @@ describe('MQTT 5.0', () => {
 
 			const client = mqtt.connect(opts)
 			client.on('error', (error) => finish(error))
+			client.on('close', () =>
+				finish(new Error('closed before sending a PINGREQ')),
+			)
 			client.on('connect', () => {
 				try {
-					assert.strictEqual(client.keepalive, 0)
+					assert.strictEqual(client.keepalive, 1)
+					assert.strictEqual(client.keepaliveManager.keepalive, 1000)
 					assert.strictEqual(client.options.keepalive, 0)
-					// keepalive disabled means no manager at all, so no pings
-					assert.isNotOk(client.keepaliveManager)
 				} catch (err) {
 					return finish(err as Error)
 				}
-				finish()
 			})
 
 			// a test that times out never reaches `finish`, and would otherwise
@@ -3063,6 +3137,39 @@ describe('MQTT 5.0', () => {
 			})
 		},
 	)
+
+	it('should keep the configured keepalive on a Server Keep Alive of 0', function _test(t, done) {
+		const server2 = new MqttServer((serverClient) => {
+			serverClient.on('connect', () => {
+				serverClient.connack({
+					reasonCode: 0,
+					properties: { serverKeepAlive: 0 },
+				})
+			})
+		}).listen(0)
+
+		const client = mqtt.connect({
+			host: 'localhost',
+			port: (server2.address() as AddressInfo).port,
+			protocolVersion: 5,
+			keepalive: 30,
+			reconnectPeriod: 0,
+		})
+		t.after(() => {
+			client.end(true)
+			server2.close()
+		})
+		client.on('error', (error) => done(error))
+		client.on('connect', () => {
+			try {
+				assert.strictEqual(client.keepalive, 30)
+				assert.strictEqual(client.keepaliveManager.keepalive, 30000)
+			} catch (err) {
+				return done(err as Error)
+			}
+			done()
+		})
+	})
 
 	it(
 		'should reconnect after receiving a packet over the configured maximum size',
@@ -4834,9 +4941,7 @@ describe('MQTT 5.0', () => {
 		)
 	})
 
-	// The tests below cover GHSA-h8jm-hm87-fqw3. They are deliberately not the
-	// last tests in this file: the `after` hook calls `process.exit(0)`, which
-	// swallows the result of whatever runs last.
+	// The receiveMaximum and inbound QoS 2 tests below cover GHSA-h8jm-hm87-fqw3.
 	const qos2Publish = (messageId: number) => ({
 		messageId,
 		topic: 'test',
