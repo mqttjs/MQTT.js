@@ -729,9 +729,10 @@ Close the client, accepts the following options:
   optional. Without it, `end()` waits for the acks only while connected and
   stops waiting when the connection closes; unacked QoS 1 and 2 publishes
   then fail as described in [`publish`](#publish). With it, their callbacks
-  stay pending until a later `reconnect()` resends the messages and they are
-  acknowledged, except with `reconnectPeriod: 0` and `clean: true`, where
-  they fail with `Connection closed`.
+  stay pending: they complete only if an `outgoingStore` created with
+  `clean: false` is passed to `reconnect({ outgoingStore })` and the resent
+  messages are acknowledged. With `reconnectPeriod: 0` and `clean: true` they
+  fail with `Connection closed`; otherwise they never settle.
 - `options`: options of disconnect.
   - `reasonCode`: Disconnect Reason Code `number`
   - `properties`: `object`
