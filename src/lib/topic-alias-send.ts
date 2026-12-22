@@ -84,8 +84,12 @@ export default class TopicAliasSend {
 	 * @returns {String} - if mapped topic exists return topic, otherwise return undefined
 	 */
 	getTopicByAlias(alias: number): string {
-		const packet = this.reserved.get(alias)
-		return packet ? packet.topic.toString() : this.aliasToTopic.get(alias)
+		return this.getReservedTopic(alias) ?? this.aliasToTopic.get(alias)
+	}
+
+	/** Topic of an alias whose PUBLISH is not written yet, see `reserve` */
+	getReservedTopic(alias: number): string | undefined {
+		return this.reserved.get(alias)?.topic.toString()
 	}
 
 	/**

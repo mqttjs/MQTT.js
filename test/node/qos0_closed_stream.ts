@@ -164,3 +164,39 @@ it(
 		await flushed
 	},
 )
+
+for (const outcome of ['drain', 'close']) {
+	it(
+		`settles all QoS 0 publishes that wait for drain on ${outcome}, with one listener`,
+		{ timeout: TEST_TIMEOUT },
+		async (t) => {
+			const client = await connectedClient(t)
+			const { stream } = client
+			const count = (event: string) => stream.listenerCount(event)
+			const before = [count('drain'), count('close')]
+			const settled: string[] = []
+			const all = new Promise<void>((resolve) => {
+				for (const id of ['1', '2', '3']) {
+					client.publish('test/topic', BIG_PAYLOAD, (err) => {
+						settled.push(`${id} ${err?.message}`)
+						if (id === '3') resolve()
+					})
+				}
+			})
+			assert.deepEqual(settled, [], 'the writes must wait for drain')
+			assert.deepEqual(
+				[count('drain'), count('close')],
+				[before[0] + 1, before[1] + 1],
+			)
+			if (outcome === 'close') stream.destroy()
+			await all
+			const message =
+				outcome === 'close' ? 'Connection closed' : undefined
+			assert.deepEqual(
+				settled,
+				['1', '2', '3'].map((id) => `${id} ${message}`),
+			)
+			assert.equal(count('drain'), before[0])
+		},
+	)
+}

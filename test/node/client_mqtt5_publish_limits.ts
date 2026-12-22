@@ -972,24 +972,159 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 	)
 
 	it(
-		'checks a publish stored across a reconnect against the new size limit',
+		'gives a publish stored across a reconnect an automatic alias of the new connection',
 		testOptions,
 		() =>
 			run(
-				{ reconnectPeriod: 20 },
+				{ autoAssignTopicAlias: true, reconnectPeriod: 20 },
 				{ topicAliasMaximum: 1 },
 				async (client, publishes) => {
-					const errors = await publishAcrossReconnect(
-						client,
-						'x'.repeat(50),
+					await publishAcrossReconnect(client, 'x')
+					assert.deepEqual(
+						publishes.map((p) => [
+							p.topic,
+							p.properties?.topicAlias,
+						]),
+						[
+							['x', 1],
+							['', 1],
+						],
 					)
-					for (const err of errors) {
-						assert.match(err?.message, /packet size \d+ exceeds/)
-					}
-					assert.deepEqual(publishes, [])
-					assert.deepEqual(client.outgoing, {})
 				},
-				{ maximumPacketSize: 40 },
+			),
+	)
+
+	for (const [reconnectProperties, error] of [
+		[{ maximumPacketSize: 40 }, /packet size \d+ exceeds/],
+		[{ maximumQoS: 0 }, /QoS 1 exceeds the server Maximum QoS 0/],
+	] as const) {
+		it(
+			`checks a publish stored across a reconnect against the new ${Object.keys(reconnectProperties)[0]}`,
+			testOptions,
+			() =>
+				run(
+					{ reconnectPeriod: 20 },
+					{ topicAliasMaximum: 1 },
+					async (client, publishes) => {
+						const errors = await publishAcrossReconnect(
+							client,
+							'x'.repeat(50),
+						)
+						for (const err of errors) {
+							assert.match(err?.message, error)
+						}
+						assert.deepEqual(publishes, [])
+						assert.deepEqual(client.outgoing, {})
+					},
+					reconnectProperties,
+				),
+		)
+	}
+
+	it(
+		'uses no alias of the old connection after reconnect() before its close event',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true },
+				{ topicAliasMaximum: 1 },
+				async (client, publishes) => {
+					// takes alias 1 on the first connection only
+					await publish(client, 'z', 'm0', { qos: 1 })
+					const { incomingStore, outgoingStore } = client
+					const reconnected = connected(client)
+					client.stream.destroy()
+					client.reconnect({ incomingStore, outgoingStore })
+					client.publish('z', 'q0')
+					const sent = publish(client, 'z', 'm1', { qos: 1 })
+					await reconnected
+					assert.isNotOk(await sent)
+					const [, first] = publishes
+					assert.strictEqual(first.topic, 'z')
+				},
+			),
+	)
+
+	it(
+		'sends a QoS 0 publish with the topic of an app-set alias that is not written yet',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const properties = { topicAlias: 1 }
+				await publish(client, 'y', 'm0', { qos: 1, properties })
+				const sent = [
+					// still means `y`
+					publish(client, '', 'm1', { qos: 1, properties }),
+					publish(client, 'x', 'm2', { qos: 1, properties }),
+				]
+				client.publish('', 'q0', { properties })
+				await Promise.all(sent)
+				assert.deepEqual(delivered(publishes), [
+					'm0 -> y',
+					'q0 -> x',
+					'm1 -> y',
+					'm2 -> x',
+				])
+			}),
+	)
+
+	it(
+		'keeps the topic of a publish replayed before its put calls back',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true, reconnectPeriod: 20 },
+				{ topicAliasMaximum: 1 },
+				async (client, publishes) => {
+					const finishPuts: (() => void)[] = []
+					const { outgoingStore } = client
+					// the packet is in the store before `put` calls back
+					outgoingStore.put = function put(packet, cb) {
+						finishPuts.push(cb)
+						return mqtt.Store.prototype.put.call(
+							this,
+							packet,
+							() => {},
+						)
+					}
+					const sent = [
+						publish(client, 'a', 'm1', { qos: 1 }),
+						publish(client, 'a', 'm2', { qos: 1 }),
+					]
+					const reconnected = connected(client)
+					client.stream.destroy()
+					await reconnected
+					await Promise.all(sent)
+					// takes alias 1 over
+					client.publish('b', 'q0')
+					// `m2` first: `m1` would set the alias to `a` again
+					finishPuts.reverse().forEach((finish) => finish())
+					delete outgoingStore.put
+					await publish(client, 'c', 'm3', { qos: 1 })
+					assert.sameMembers(
+						[...new Set(delivered(publishes))],
+						['m1 -> a', 'm2 -> a', 'q0 -> b', 'm3 -> c'],
+					)
+				},
+			),
+	)
+
+	it(
+		'forgets an app-set alias once an automatic one has replaced it',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true },
+				{ topicAliasMaximum: 1 },
+				async (client) => {
+					const properties = { topicAlias: 1 }
+					await publish(client, 'x', 'm1', { qos: 1, properties })
+					await publish(client, 'a', 'm2', { qos: 1 })
+					const put = sinon.spy(client.outgoingStore, 'put')
+					await publish(client, '', 'm3', { qos: 1, properties })
+					const stored = put.firstCall.args[0] as IPublishPacket
+					assert.strictEqual(stored.topic, 'a')
+				},
 			),
 	)
 
@@ -1046,4 +1181,152 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 			)
 		},
 	)
+})
+
+describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
+	/** A connected or offline client whose store fails or holds `put`. */
+	async function start(
+		options: mqtt.IClientOptions,
+		properties?: IConnackPacket['properties'],
+	) {
+		const { server, port, publishes } = await startServer(properties)
+		const messageIdProvider = new UniqueMessageIdProvider()
+		const client = mqtt.connect({
+			port,
+			protocolVersion: 5,
+			reconnectPeriod: 0,
+			messageIdProvider,
+			...options,
+		})
+		return { server, client, publishes, messageIdProvider }
+	}
+
+	it(
+		'replays the topic of a publish on every connection, not an old alias',
+		testOptions,
+		async () => {
+			const topics: string[] = []
+			let connections = 0
+			const server = new MqttServer((serverClient) => {
+				const connection = ++connections
+				serverClient.on('error', () => {})
+				serverClient.on('connect', () => {
+					serverClient.connack({
+						reasonCode: 0,
+						sessionPresent: false,
+						properties: { topicAliasMaximum: 1 },
+					})
+				})
+				serverClient.on('publish', (packet: IPublishPacket) => {
+					const last = packet.payload.toString() === 'm2'
+					if (last) {
+						topics.push(packet.topic)
+					}
+					// `m2` is acked on the third connection only
+					if (last && connection < 3) {
+						serverClient.stream.destroy()
+					} else if (connection > 1) {
+						serverClient.puback({ messageId: packet.messageId })
+					}
+				})
+			})
+			server.listen(0)
+			await once(server, 'listening')
+			const client = mqtt.connect({
+				port: (server.address() as AddressInfo).port,
+				protocolVersion: 5,
+				reconnectPeriod: 20,
+				autoAssignTopicAlias: true,
+			})
+			try {
+				await connected(client)
+				const sent = [
+					publish(client, 't', 'm1', { qos: 1 }),
+					publish(client, 't', 'm2', { qos: 1 }),
+				]
+				assert.deepEqual((await Promise.all(sent)).filter(Boolean), [])
+				// alias 1 is known on the first two connections, not on the third
+				assert.deepEqual(topics, ['', '', 't'])
+			} finally {
+				await stop(client, server)
+			}
+		},
+	)
+
+	for (const duringReplay of [false, true]) {
+		it(
+			`sends an offline publish stored ${duringReplay ? 'during the replay' : 'after the CONNACK'}`,
+			testOptions,
+			async () => {
+				const store = new mqtt.Store()
+				let finishPut: () => void
+				const { server, client, publishes } = await start({
+					outgoingStore: store,
+				})
+				try {
+					const first = publish(client, 'a', 'm1', { qos: 1 })
+					const { put } = store
+					store.put = (packet, cb) => {
+						store.put = put
+						finishPut = () => store.put(packet, cb)
+						return store
+					}
+					const late = publish(client, 'b', 'm2', { qos: 1 })
+					if (duringReplay) {
+						client.once('packetreceive', () => {
+							client.once('packetsend', () => finishPut())
+						})
+						await connected(client)
+					} else {
+						await connected(client)
+						finishPut()
+					}
+					assert.isNotOk(await first)
+					assert.isNotOk(await late)
+					assert.deepEqual(
+						publishes.map((p) => [p.topic, p.dup]),
+						[
+							['a', false],
+							['b', false],
+						],
+					)
+					assert.deepEqual(client.outgoing, {})
+				} finally {
+					await stop(client, server)
+				}
+			},
+		)
+	}
+
+	for (const online of [true, false]) {
+		it(
+			`fails a publish made ${online ? 'online' : 'offline'} when the store refuses it`,
+			testOptions,
+			async () => {
+				const store = new mqtt.Store()
+				const { server, client, publishes, messageIdProvider } =
+					await start({ outgoingStore: store })
+				try {
+					if (online) {
+						await connected(client)
+					}
+					store.put = (_packet, cb) => {
+						setImmediate(() => cb(new Error('disk full')))
+						return store
+					}
+					const failed = publish(client, 'a', 'm1', { qos: 1 })
+					const messageId = client.getLastMessageId()
+					assert.strictEqual((await failed)?.message, 'disk full')
+					assert.deepEqual(client.outgoing, {})
+					assert.isTrue(
+						messageIdProvider.register(messageId),
+						'message id freed',
+					)
+					assert.deepEqual(publishes, [])
+				} finally {
+					await stop(client, server)
+				}
+			},
+		)
+	}
 })
