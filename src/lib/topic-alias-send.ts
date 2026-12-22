@@ -57,6 +57,18 @@ export default class TopicAliasSend {
 	}
 
 	/**
+	 * `put` for an alias the app set. It is newer than a mapping still reserved
+	 * for the alias, which an automatic alias is not.
+	 */
+	putAppSet(topic: string, alias: number): boolean {
+		const registered = this.put(topic, alias)
+		if (registered) {
+			this.reserved.delete(alias)
+		}
+		return registered
+	}
+
+	/**
 	 * Hold the mapping of a publish that is not written yet. `getTopicByAlias`
 	 * sees it, `getAliasByTopic` does not: the server cannot resolve it yet.
 	 * @returns {Boolean} - false if the alias is out of range
@@ -70,11 +82,15 @@ export default class TopicAliasSend {
 		return true
 	}
 
+	/** False once a later publish took the alias. */
+	isReservedBy(packet: IPublishPacket): boolean {
+		return this.reserved.get(packet.properties?.topicAlias) === packet
+	}
+
 	/** Drop the reservation of `packet`, unless a later publish took the alias. */
 	release(packet: IPublishPacket) {
-		const alias = packet.properties?.topicAlias
-		if (alias && this.reserved.get(alias) === packet) {
-			this.reserved.delete(alias)
+		if (this.isReservedBy(packet)) {
+			this.reserved.delete(packet.properties.topicAlias)
 		}
 	}
 

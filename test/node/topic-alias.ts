@@ -52,5 +52,11 @@ describe('TopicAliasSend', () => {
 		t.release(y)
 		assert.equal(t.getTopicByAlias(1), 'a')
 		assert.isFalse(t.reserve({ ...x, properties: { topicAlias: 2 } }))
+		// a mapping the app sets later wins, an automatic one does not
+		t.reserve(x)
+		t.put('auto', 1)
+		assert.equal(t.getTopicByAlias(1), 'x')
+		assert.isTrue(t.putAppSet('b', 1))
+		assert.equal(t.getTopicByAlias(1), 'b')
 	})
 })

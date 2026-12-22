@@ -638,7 +638,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			cmd: PendingCommand
 			cb: (err: Error, packet?: Packet) => void
 			/** A PUBLISH not written on any connection yet, even if stored with DUP 1 */
-			unsent?: boolean
+			neverSent?: boolean
 		}
 	>
 
@@ -1616,7 +1616,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					this.outgoing[packet.messageId] = {
 						volatile: false,
 						cmd: 'publish',
-						unsent: true,
+						neverSent: true,
 						cb: callback || this.noop,
 					}
 					this.log('MqttClient:publish: packet cmd: %s', packet.cmd)
@@ -2700,8 +2700,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			// The original packet is for sending.
 			// The cloned storePacket is for storing to resend on reconnect.
 			// Topic Alias must not be used after disconnected.
-			// The stored copy has DUP 1 because it is sent right after the
-			// put: in the outgoing store, DUP 1 means "sent" (see `_onConnect`).
+			// The stored copy has DUP 1 because it is normally sent right after
+			// the put; until then the `outgoing` entry has `neverSent`.
 			storePacket = { ...clone(packet), dup: true }
 			err = this._removeTopicAliasAndRecoverTopicName(
 				storePacket as IPublishPacket,
@@ -2712,10 +2712,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		const { stream } = this
 		const { topic, properties } = storePacket as IPublishPacket
-		const entry =
-			packet.cmd === 'publish'
-				? this.outgoing[packet.messageId]
-				: undefined
+		const entry = this.outgoing[packet.messageId]
 		this.outgoingStore.put(storePacket, (err2) => {
 			if (err2) {
 				if (packet.cmd === 'publish') {
@@ -2726,47 +2723,78 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err2)
 			}
 			cbStorePut()
-			if (packet.cmd !== 'publish') {
-				if (this.connected) {
-					this._writePacket(packet, cb)
+			// a mapping ends with its connection (MQTT 5 3.3.2.3.4), and the new
+			// server has its own limits: send the stored copy, after the CONNACK
+			const moved = packet.cmd === 'publish' && this.stream !== stream
+			if (!this.connected || moved) {
+				this.log(
+					'storeAndSend :: connection changed, %s %d waits for the replay',
+					packet.cmd,
+					packet.messageId,
+				)
+				if (packet.cmd === 'publish') {
+					this._sendIfReplayMissed(
+						storePacket as IPublishPacket,
+						entry,
+					)
 				} else {
-					// nothing may be written before the CONNACK: the replay sends it
 					cb()
 				}
 				return
 			}
-			if (!this.connected || this.stream !== stream) {
-				// a mapping ends with its connection (MQTT 5 3.3.2.3.4), and the new
-				// server has its own limits: send the stored copy, after the CONNACK
-				this._sendIfReplayMissed(storePacket as IPublishPacket, entry)
+			if (packet.cmd !== 'publish') {
+				this._writePacket(packet, cb)
 				return
 			}
-			let toWrite = packet
-			const alias = packet.properties?.topicAlias
-			if (
-				alias &&
-				packet.topic.length === 0 &&
-				this.topicAliasSend?.getWrittenTopic(alias) !== topic
-			) {
-				// the alias was given to another topic during the put
-				toWrite = { ...packet, topic, properties }
-			}
-			// `_sendPacket` left the size of these to this check
-			const checkSize =
-				toWrite !== packet || this._takesAutomaticAlias(packet)
-			const refused =
-				(checkSize && this._checkPacketSize(toWrite)) ||
-				this._applyTopicAlias(toWrite)
-			this.topicAliasSend?.release(packet)
-			if (refused) {
-				this._failPublish(toWrite, refused, cb)
-				return
-			}
-			if (entry) {
-				entry.unsent = false
-			}
-			this._writePacket(toWrite, cb)
+			this._writeStoredPublish(packet, { topic, properties }, entry, cb)
 		})
+	}
+
+	/**
+	 * Writes a publish once it is stored, on the connection it was made on.
+	 * `withoutAlias` replaces its topic and properties if its alias has moved.
+	 */
+	private _writeStoredPublish(
+		packet: IPublishPacket,
+		withoutAlias: Pick<IPublishPacket, 'topic' | 'properties'>,
+		entry: MqttClient['outgoing'][number] | undefined,
+		cb: DoneCallback,
+	) {
+		const aliasMoved = this._aliasMoved(packet, withoutAlias.topic)
+		const toWrite = aliasMoved ? { ...packet, ...withoutAlias } : packet
+		if (aliasMoved) {
+			this.log(
+				'_writeStoredPublish :: alias %d has moved, sending messageId %d with its topic',
+				packet.properties.topicAlias,
+				packet.messageId,
+			)
+		}
+		// `_sendPacket` checked neither the size with an automatic alias nor the
+		// size with the topic restored
+		const checkSize = aliasMoved || this._takesAutomaticAlias(packet)
+		const refused =
+			(checkSize && this._checkPacketSize(toWrite)) ||
+			this._applyTopicAlias(toWrite)
+		this.topicAliasSend?.release(packet)
+		if (refused) {
+			this._failPublish(toWrite, refused, cb)
+			return
+		}
+		if (entry) {
+			entry.neverSent = false
+		}
+		this._writePacket(toWrite, cb)
+	}
+
+	/** Whether the app-set alias of a publish was given to another topic during its `put`. */
+	private _aliasMoved(packet: IPublishPacket, topic: string | Buffer) {
+		const alias = packet.properties?.topicAlias
+		if (!alias || !this.topicAliasSend) {
+			return false
+		}
+		return packet.topic.length === 0
+			? this.topicAliasSend.getWrittenTopic(alias) !== topic
+			: !this.topicAliasSend.isReservedBy(packet)
 	}
 
 	/**
@@ -2803,7 +2831,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 							)
 							const registered = writeLater
 								? this.topicAliasSend.reserve(packet)
-								: this.topicAliasSend.put(topic, alias)
+								: this.topicAliasSend.putAppSet(topic, alias)
 							if (!registered) {
 								this.log(
 									'applyTopicAlias :: error out of range. topic: %s - alias: %d',
@@ -3048,6 +3076,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/** Lets a graceful `end()` go on once nothing is pending. */
+	private _checkOutgoingEmpty() {
+		if (this.disconnecting && Object.keys(this.outgoing).length === 0) {
+			this.emit('outgoingEmpty')
+		}
+	}
+
 	/** Fails a refused publish, freeing its message id and store entry. */
 	private _failPublish(packet: IPublishPacket, err: Error, cb: DoneCallback) {
 		this.log(
@@ -3070,12 +3105,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			setImmediate(() => {
 				entry.cb(err)
 				// `end()` waits for it, as after the last ack (see `handleAck`)
-				if (
-					this.disconnecting &&
-					Object.keys(this.outgoing).length === 0
-				) {
-					this.emit('outgoingEmpty')
-				}
+				this._checkOutgoingEmpty()
 				this._invokeStoreProcessingQueue()
 			})
 		})
@@ -3203,7 +3233,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (noStore) {
 			const entry = this.outgoing[packet.messageId]
 			if (entry) {
-				entry.unsent = false
+				entry.neverSent = false
 			}
 			this._writePacket(packet, cb)
 			return
@@ -3536,12 +3566,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
-				// A PUBLISH that is `unsent`, or stored with DUP 0 (`_storeAndSend`),
+				// A PUBLISH with `neverSent`, or stored with DUP 0 (`_storeAndSend`),
 				// was never sent, so it is not session state; a stored PUBREL
 				// was always sent.
 				const neverSent =
 					packet2.cmd === 'publish' &&
-					(!packet2.dup || !!this.outgoing[packet2.messageId]?.unsent)
+					(!packet2.dup ||
+						!!this.outgoing[packet2.messageId]?.neverSent)
 
 				if (discardOutgoingSession && !neverSent) {
 					this._discardOutgoingSessionPacket(packet2, storeDeliver)
@@ -3558,7 +3589,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						// the outgoing store holds publishes and pubrels, and
 						// the two are waiting for different acks
 						cmd: packet2.cmd as PendingCommand,
-						unsent: neverSent,
+						neverSent,
 						cb(err, status) {
 							// Ensure that the original callback passed in to publish gets invoked
 							if (cb) {
@@ -3700,7 +3731,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _discardOutgoingSessionPacket(packet: Packet, next: () => void) {
 		const { messageId } = packet
 		const pending = this.outgoing[messageId]
-		delete this.outgoing[messageId]
 		this._packetIdsDuringStoreProcessing[messageId] = true
 		this.log(
 			'_discardOutgoingSessionPacket :: session not resumed, dropping %s %d (topic %s, %s)',
@@ -3717,7 +3747,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					err,
 				)
 			}
-			if (pending) {
+			// only now: a new publish must not take the id while the store has it
+			if (pending && this.outgoing[messageId] === pending) {
+				delete this.outgoing[messageId]
 				pending.cb(
 					new Error(
 						packet.cmd === 'pubrel'
@@ -3725,6 +3757,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 							: 'Session lost (Session Present 0): the message was sent but not acknowledged, and is not sent again',
 					),
 				)
+				this._checkOutgoingEmpty()
 			}
 			// a synchronous store would otherwise recurse once per packet
 			nextTick(next)

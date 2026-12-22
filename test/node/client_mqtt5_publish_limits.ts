@@ -615,6 +615,21 @@ class LaterStore extends mqtt.Store {
 	}
 }
 
+/** Holds the next `put` of `store`; `exposed`: the packet is readable meanwhile. */
+function holdNextPut(store: mqtt.Store, exposed = false) {
+	const { put } = store
+	return new Promise<() => void>((resolve) => {
+		store.put = (packet, cb) => {
+			store.put = put
+			if (exposed) {
+				store.put(packet, () => {})
+			}
+			resolve(() => (exposed ? cb() : store.put(packet, cb)))
+			return store
+		}
+	})
+}
+
 /** `payload -> topic` of each publish, with aliases resolved as a broker does. */
 function delivered(publishes: IPublishPacket[]) {
 	const aliases = new Map<number, string>()
@@ -1134,6 +1149,52 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 	)
 
 	it(
+		'resolves an app-set alias to the last publish that set it, while an older one is stored',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const properties = { topicAlias: 1 }
+				const pending = publish(client, 'd', 'm1', {
+					qos: 1,
+					properties,
+				})
+				client.publish('a', 'q1', { properties })
+				client.publish('', 'q2', { properties })
+				assert.isNotOk(await pending)
+				client.publish('', 'q3', { properties })
+				await publish(client, '', 'm2', { qos: 1, properties })
+				assert.deepEqual(delivered(publishes), [
+					'q1 -> a',
+					'q2 -> a',
+					'm1 -> d',
+					'q3 -> a',
+					'm2 -> a',
+				])
+			}),
+	)
+
+	it(
+		'keeps the last app-set mapping when puts call back out of order',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const store = client.outgoingStore as LaterStore
+				const properties = { topicAlias: 1 }
+				store.delay = 40
+				const first = publish(client, 'a', 'm1', { qos: 1, properties })
+				store.delay = 10
+				await publish(client, 'b', 'm2', { qos: 1, properties })
+				assert.isNotOk(await first)
+				await publish(client, '', 'm3', { qos: 1, properties })
+				assert.deepEqual(delivered(publishes), [
+					'm2 -> b',
+					'm1 -> a',
+					'm3 -> b',
+				])
+			}),
+	)
+
+	it(
 		'forgets an app-set alias once an automatic one has replaced it',
 		testOptions,
 		() =>
@@ -1282,19 +1343,14 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 			testOptions,
 			async () => {
 				const store = new mqtt.Store()
-				let finishPut: () => void
 				const { server, client, publishes } = await start({
 					outgoingStore: store,
 				})
 				try {
 					const first = publish(client, 'a', 'm1', { qos: 1 })
-					const { put } = store
-					store.put = (packet, cb) => {
-						store.put = put
-						finishPut = () => store.put(packet, cb)
-						return store
-					}
+					const held = holdNextPut(store)
 					const late = publish(client, 'b', 'm2', { qos: 1 })
+					const finishPut = await held
 					if (duringReplay) {
 						client.once('packetreceive', () => {
 							client.once('packetsend', () => finishPut())
@@ -1358,19 +1414,13 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 		testOptions,
 		async () => {
 			const store = new mqtt.Store()
-			let finishPut: () => void
-			const { put } = store
-			// the packet is in the store before `put` calls back
-			store.put = (packet, cb) => {
-				store.put = put
-				finishPut = () => cb()
-				return store.put(packet, () => {})
-			}
+			const held = holdNextPut(store, true)
 			const { server, client, publishes } = await start({
 				outgoingStore: store,
 			})
 			try {
 				const sent = publish(client, 'a', 'm1', { qos: 1 })
+				const finishPut = await held
 				client.once('packetsend', () => {
 					// the replay writes `m1` next
 					client.once('packetsend', () => finishPut())
@@ -1421,10 +1471,20 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 		},
 	)
 
-	for (const [reason, connack, error] of [
-		['is too large', { maximumPacketSize: 100 }, /packet size/],
-		['cannot be stored', {}, /disk full/],
-	] as const) {
+	for (const { reason, connack, putFails, error } of [
+		{
+			reason: 'is too large',
+			connack: { maximumPacketSize: 100 },
+			putFails: false,
+			error: /packet size/,
+		},
+		{
+			reason: 'cannot be stored',
+			connack: {},
+			putFails: true,
+			error: /disk full/,
+		},
+	]) {
 		it(
 			`end() finishes when its last pending publish ${reason}`,
 			testOptions,
@@ -1436,7 +1496,7 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 				)
 				try {
 					await connected(client)
-					if (error.source === 'disk full') {
+					if (putFails) {
 						store.put = (_packet, cb) => {
 							setTimeout(() => cb(new Error('disk full')), 20)
 							return store
@@ -1456,7 +1516,7 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 
 	/**
 	 * Runs `test` on a client with `clean: false`, against a server that keeps
-	 * no session. `events` has the packets of the second connection, in order.
+	 * no session. `events` has the packets after the first connection, in order.
 	 * The server never acks on the first one, and answers the second CONNECT
 	 * only when `sendConnack` is called.
 	 */
@@ -1490,10 +1550,15 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 					connack()
 					return
 				}
-				onSecondConnect(() => {
+				const sendConnack = () => {
 					events.push('connack')
 					connack(connackProperties)
-				})
+				}
+				if (connections === 2) {
+					onSecondConnect(sendConnack)
+				} else {
+					sendConnack()
+				}
 			})
 			serverClient.on('publish', (packet: IPublishPacket) => {
 				const { messageId, qos, dup } = packet
@@ -1527,21 +1592,6 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 		} finally {
 			await stop(client, server)
 		}
-	}
-
-	/** Holds the next `put` of `store`; `exposed`: the packet is readable meanwhile. */
-	function holdNextPut(store: mqtt.Store, exposed = false) {
-		const { put } = store
-		return new Promise<() => void>((resolve) => {
-			store.put = (packet, cb) => {
-				store.put = put
-				if (exposed) {
-					store.put(packet, () => {})
-				}
-				resolve(() => (exposed ? cb() : store.put(packet, cb)))
-				return store
-			}
-		})
 	}
 
 	/** Long enough for a packet written now to reach the local server. */
@@ -1649,6 +1699,81 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 					sendConnack()
 					assert.isNotOk(await sent)
 					assert.deepEqual(events, ['connack', 'pubrel'])
+				},
+			)
+		},
+	)
+
+	it(
+		'sends a publish whose replay was cut off before it was written',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store, reconnectPeriod: 0 },
+				async (client, events, secondConnect) => {
+					const { incomingStore, outgoingStore } = client
+					const reconnect = () =>
+						client.reconnect({ incomingStore, outgoingStore })
+					const closed = () =>
+						new Promise<void>((resolve) => {
+							client.once('close', () => resolve())
+						})
+					let down = closed()
+					client.stream.destroy()
+					await down
+					const sent = publish(client, 'a', 'm1', { qos: 1 })
+					// the replay marks the stored copy as sent before it writes it
+					const held = holdNextPut(store, true)
+					reconnect()
+					;(await secondConnect)()
+					const finishPut = await held
+					down = closed()
+					client.stream.destroy()
+					await down
+					reconnect()
+					assert.isNotOk(await sent)
+					finishPut()
+					assert.include(events, 'm1')
+				},
+			)
+		},
+	)
+
+	it(
+		'keeps the message id of a lost publish until the store has deleted it',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{
+					outgoingStore: store,
+					messageIdProvider: new UniqueMessageIdProvider(),
+				},
+				async (client, events, secondConnect) => {
+					const lost = publish(client, 'a', 'm1', { qos: 1 })
+					const lostId = client.getLastMessageId()
+					const { del } = store
+					const delStarted = new Promise<() => void>((resolve) => {
+						store.del = (packet, cb) => {
+							store.del = del
+							resolve(() => store.del(packet, cb))
+							return store
+						}
+					})
+					client.stream.destroy()
+					;(await secondConnect)()
+					const finishDel = await delStarted
+					client.stream.destroy()
+					await new Promise<void>((resolve) => {
+						client.once('close', () => resolve())
+					})
+					const next = publish(client, 'a', 'm2', { qos: 1 })
+					assert.notEqual(client.getLastMessageId(), lostId)
+					finishDel()
+					assert.match((await lost)?.message, /Session lost/)
+					assert.isNotOk(await next)
+					assert.notInclude(events, 'm1')
 				},
 			)
 		},
