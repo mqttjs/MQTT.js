@@ -287,6 +287,64 @@ describe('subscriptions queued while offline', () => {
 		},
 	)
 	it(
+		'does not send queued requests after end() during an unanswered retry',
+		{ timeout: 5000 },
+		async (t) => {
+			let connects = 0
+			let unanswered: () => void
+			const retrying = new Promise<void>((resolve) => {
+				unanswered = resolve
+			})
+			const requested: string[] = []
+			const client = await rawBroker(
+				t,
+				(socket, packet) => {
+					if (packet.cmd === 'connect') {
+						connects++
+						// the second connection never gets a CONNACK
+						if (connects === 2) {
+							unanswered()
+						} else {
+							socket.write(
+								mqttPacket.generate({
+									cmd: 'connack',
+									returnCode: 0,
+									sessionPresent: false,
+								}),
+							)
+						}
+					} else if (packet.cmd === 'subscribe') {
+						requested.push(
+							...packet.subscriptions.map((sub) => sub.topic),
+						)
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'suback',
+								messageId: packet.messageId,
+								granted: packet.subscriptions.map(() => 0),
+							}),
+						)
+					}
+				},
+				{ reconnectPeriod: 60_000, resubscribe: false },
+			)
+			await once(client, 'connect')
+			client.stream.destroy()
+			await once(client, 'close')
+			const queued = client.subscribeAsync('queued')
+			const rejected = rejects(queued, /Connection closed/)
+			client.reconnect()
+			await retrying
+			await client.endAsync(true)
+			await rejected
+			const connected = once(client, 'connect')
+			client.reconnect()
+			await connected
+			await client.subscribeAsync('barrier')
+			assert.deepEqual(requested, ['barrier'])
+		},
+	)
+	it(
 		'sends a queued subscription when end() runs before the CONNACK',
 		{ timeout: 5000 },
 		async (t) => {

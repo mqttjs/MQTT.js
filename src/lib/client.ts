@@ -2236,13 +2236,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// No connection is left to acknowledge queued requests, so fail them now.
 		if (this._closedStreams.has(this.stream)) {
 			this._flushVolatile()
-			// their callbacks just failed, so a later reconnect() must not send them
-			for (let i = this.queue.length - 1; i >= 0; i--) {
-				const { cmd } = this.queue[i].packet
-				if (cmd === 'subscribe' || cmd === 'unsubscribe') {
-					this.queue.splice(i, 1)
-				}
-			}
 		}
 
 		if (!force && Object.keys(this.outgoing).length > 0) {
@@ -2356,32 +2349,45 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _flushVolatile() {
 		if (this.outgoing) {
+			// queued (unsent) requests, keyed like `outgoing`
+			const queuedIds = new Set<string>()
+			for (const { packet } of this.queue) {
+				if (
+					packet.cmd === 'subscribe' ||
+					packet.cmd === 'unsubscribe'
+				) {
+					queuedIds.add(String(packet.messageId))
+				}
+			}
 			// Unsent requests keep their callbacks only while a reconnect will deliver them.
-			const keptIds = new Set(
-				this._willReconnect()
-					? this.queue
-							.filter(
-								({ packet }) =>
-									packet.cmd === 'subscribe' ||
-									packet.cmd === 'unsubscribe',
-							)
-							.map(({ packet }) => String(packet.messageId))
-					: [],
-			)
+			const keepQueued = this._willReconnect()
 			this.log(
 				'_flushVolatile :: failing volatile callbacks, keeping %d queued for the reconnect',
-				keptIds.size,
+				keepQueued ? queuedIds.size : 0,
 			)
+			const failedIds = new Set<number>()
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
 					this.outgoing[messageId].volatile &&
-					!keptIds.has(messageId) &&
+					!(keepQueued && queuedIds.has(messageId)) &&
 					typeof this.outgoing[messageId].cb === 'function'
 				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
 					delete this.outgoing[messageId]
+					failedIds.add(Number(messageId))
 				}
 			})
+			// a request whose callback failed must not be sent by a later connection
+			for (let i = this.queue.length - 1; i >= 0; i--) {
+				const { packet } = this.queue[i]
+				if (
+					(packet.cmd === 'subscribe' ||
+						packet.cmd === 'unsubscribe') &&
+					failedIds.has(packet.messageId)
+				) {
+					this.queue.splice(i, 1)
+				}
+			}
 		}
 	}
 
