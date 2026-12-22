@@ -437,7 +437,8 @@ export interface IClientOptions extends ISecureClientOptions {
 	 */
 	clean?: boolean
 	/**
-	 *  60 seconds, set to 0 to disable
+	 *  60 seconds, set to 0 to disable. An MQTT 5 broker's Server Keep Alive
+	 *  overrides it, 0 included: see `MqttClient.keepalive`
 	 */
 	keepalive?: number
 	/**
@@ -3084,11 +3085,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const serverKeepAlive = this.connected
 			? this._serverProperties?.serverKeepAlive
 			: undefined
-		// a configured keepalive of 0 disables it and the broker cannot turn it
-		// back on, a `serverKeepAlive` of 0 is the broker declining to set one
-		return serverKeepAlive && this.options.keepalive
-			? serverKeepAlive
-			: this.options.keepalive
+		// the broker value wins, a configured 0 included [MQTT-3.2.2-21]; a
+		// `serverKeepAlive` of 0 is the broker declining to set one
+		return serverKeepAlive || this.options.keepalive
 	}
 
 	/**
