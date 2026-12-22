@@ -637,6 +637,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			 */
 			cmd: PendingCommand
 			cb: (err: Error, packet?: Packet) => void
+			/** A PUBLISH not written on any connection yet, even if stored with DUP 1 */
+			unsent?: boolean
 		}
 	>
 
@@ -1614,6 +1616,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					this.outgoing[packet.messageId] = {
 						volatile: false,
 						cmd: 'publish',
+						unsent: true,
 						cb: callback || this.noop,
 					}
 					this.log('MqttClient:publish: packet cmd: %s', packet.cmd)
@@ -2709,6 +2712,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		const { stream } = this
 		const { topic, properties } = storePacket as IPublishPacket
+		const entry =
+			packet.cmd === 'publish'
+				? this.outgoing[packet.messageId]
+				: undefined
 		this.outgoingStore.put(storePacket, (err2) => {
 			if (err2) {
 				if (packet.cmd === 'publish') {
@@ -2719,35 +2726,44 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err2)
 			}
 			cbStorePut()
-			// a mapping ends with its connection (MQTT 5 3.3.2.3.4): on a new one,
-			// send the stored topic without the alias
-			const moved = packet.cmd === 'publish' && this.stream !== stream
-			const toWrite = moved ? { ...packet, topic, properties } : packet
-			if (moved) {
-				this.log(
-					'storeAndSend :: new connection, sending messageId %d with its topic and no alias',
-					packet.messageId,
-				)
+			if (packet.cmd !== 'publish') {
+				if (this.connected) {
+					this._writePacket(packet, cb)
+				} else {
+					// nothing may be written before the CONNACK: the replay sends it
+					cb()
+				}
+				return
 			}
-			// until the CONNACK, `topicAliasSend` is the one of the old connection
-			const aliasesAreCurrent = !moved || this.connected
+			if (!this.connected || this.stream !== stream) {
+				// a mapping ends with its connection (MQTT 5 3.3.2.3.4), and the new
+				// server has its own limits: send the stored copy, after the CONNACK
+				this._sendIfReplayMissed(storePacket as IPublishPacket, entry)
+				return
+			}
+			let toWrite = packet
+			const alias = packet.properties?.topicAlias
+			if (
+				alias &&
+				packet.topic.length === 0 &&
+				this.topicAliasSend?.getWrittenTopic(alias) !== topic
+			) {
+				// the alias was given to another topic during the put
+				toWrite = { ...packet, topic, properties }
+			}
 			// `_sendPacket` left the size of these to this check
 			const checkSize =
-				moved ||
-				(packet.cmd === 'publish' && this._takesAutomaticAlias(packet))
+				toWrite !== packet || this._takesAutomaticAlias(packet)
 			const refused =
-				(moved && this._checkOutgoingPublish(toWrite)) ||
-				(checkSize &&
-					this._checkPacketSize(toWrite as IPublishPacket)) ||
-				(aliasesAreCurrent && this._applyTopicAlias(toWrite))
-			// a moved publish registered nothing: offline publishes may still
-			// need its reservation until the CONNACK drops it
-			if (!moved) {
-				this.topicAliasSend?.release(packet as IPublishPacket)
-			}
+				(checkSize && this._checkPacketSize(toWrite)) ||
+				this._applyTopicAlias(toWrite)
+			this.topicAliasSend?.release(packet)
 			if (refused) {
-				this._failPublish(toWrite as IPublishPacket, refused, cb)
+				this._failPublish(toWrite, refused, cb)
 				return
+			}
+			if (entry) {
+				entry.unsent = false
 			}
 			this._writePacket(toWrite, cb)
 		})
@@ -3185,6 +3201,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// For resend upon reconnection, "noStore" is set to true. This is because the message is already stored in the store.
 		// This is to avoid interrupting other processes while recording to the store.
 		if (noStore) {
+			const entry = this.outgoing[packet.messageId]
+			if (entry) {
+				entry.unsent = false
+			}
 			this._writePacket(packet, cb)
 			return
 		}
@@ -3516,9 +3536,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
-				// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
-				// it is not session state; a stored PUBREL was always sent.
-				const neverSent = packet2.cmd === 'publish' && !packet2.dup
+				// A PUBLISH that is `unsent`, or stored with DUP 0 (`_storeAndSend`),
+				// was never sent, so it is not session state; a stored PUBREL
+				// was always sent.
+				const neverSent =
+					packet2.cmd === 'publish' &&
+					(!packet2.dup || !!this.outgoing[packet2.messageId]?.unsent)
 
 				if (discardOutgoingSession && !neverSent) {
 					this._discardOutgoingSessionPacket(packet2, storeDeliver)
@@ -3535,6 +3558,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						// the outgoing store holds publishes and pubrels, and
 						// the two are waiting for different acks
 						cmd: packet2.cmd as PendingCommand,
+						unsent: neverSent,
 						cb(err, status) {
 							// Ensure that the original callback passed in to publish gets invoked
 							if (cb) {
@@ -3621,9 +3645,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/**
 	 * Sends a stored PUBLISH that was never sent, after marking its stored
-	 * copy as sent (DUP 1, see `_storeAndSend`).
+	 * copy as sent (DUP 1, see `_storeAndSend`) if it is not yet.
 	 */
 	private _sendNeverSentPacket(packet: IPublishPacket) {
+		if (packet.dup) {
+			this._sendPacket(
+				{ ...packet, dup: false },
+				undefined,
+				undefined,
+				true,
+			)
+			return
+		}
 		this.outgoingStore.put({ ...packet, dup: true }, (err) => {
 			if (err) {
 				this.log(
@@ -3637,7 +3670,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		})
 	}
 
-	/** Sends an offline publish that was stored too late for the replay of this connection. */
+	/** Sends a publish that was stored too late for the replay of this connection. */
 	private _sendIfReplayMissed(
 		packet: IPublishPacket,
 		entry: MqttClient['outgoing'][number] | undefined,

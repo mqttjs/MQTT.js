@@ -1110,6 +1110,30 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 	)
 
 	it(
+		'keeps the topic of an alias-only publish when its alias moves to another topic during the put',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const properties = { topicAlias: 1 }
+				await publish(client, 'a', 'm1', { qos: 1, properties })
+				const pending = publish(client, '', 'm2', {
+					qos: 1,
+					properties,
+				})
+				client.publish('b', 'q0', { properties })
+				assert.isNotOk(await pending)
+				// `m2` left the alias to `b`
+				await publish(client, '', 'm3', { qos: 1, properties })
+				assert.deepEqual(delivered(publishes), [
+					'm1 -> a',
+					'q0 -> b',
+					'm2 -> a',
+					'm3 -> b',
+				])
+			}),
+	)
+
+	it(
 		'forgets an app-set alias once an automatic one has replaced it',
 		testOptions,
 		() =>
@@ -1429,4 +1453,204 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 			},
 		)
 	}
+
+	/**
+	 * Runs `test` on a client with `clean: false`, against a server that keeps
+	 * no session. `events` has the packets of the second connection, in order.
+	 * The server never acks on the first one, and answers the second CONNECT
+	 * only when `sendConnack` is called.
+	 */
+	async function runReconnect(
+		options: mqtt.IClientOptions,
+		test: (
+			client: MqttClient,
+			events: string[],
+			secondConnect: Promise<() => void>,
+		) => Promise<void>,
+		connackProperties?: IConnackPacket['properties'],
+	) {
+		const events: string[] = []
+		let connections = 0
+		let onSecondConnect: (sendConnack: () => void) => void
+		const secondConnect = new Promise<() => void>((resolve) => {
+			onSecondConnect = resolve
+		})
+		const server = new MqttServer((serverClient) => {
+			const first = ++connections === 1
+			const connack = (properties?: IConnackPacket['properties']) =>
+				serverClient.connack({
+					reasonCode: 0,
+					returnCode: 0,
+					sessionPresent: false,
+					properties,
+				})
+			serverClient.on('error', () => {})
+			serverClient.on('connect', () => {
+				if (first) {
+					connack()
+					return
+				}
+				onSecondConnect(() => {
+					events.push('connack')
+					connack(connackProperties)
+				})
+			})
+			serverClient.on('publish', (packet: IPublishPacket) => {
+				const { messageId, qos, dup } = packet
+				if (!first) {
+					events.push(`${packet.payload}${dup ? ' dup' : ''}`)
+				}
+				if (qos === 2) {
+					serverClient.pubrec({ messageId })
+				} else if (!first) {
+					serverClient.puback({ messageId })
+				}
+			})
+			serverClient.on('pubrel', ({ messageId }) => {
+				events.push('pubrel')
+				serverClient.pubcomp({ messageId })
+			})
+		})
+		server.listen(0)
+		await once(server, 'listening')
+		const client = mqtt.connect({
+			port: (server.address() as AddressInfo).port,
+			protocolVersion: 5,
+			clientId: 'reconnect',
+			clean: false,
+			reconnectPeriod: 20,
+			...options,
+		})
+		try {
+			await connected(client)
+			await test(client, events, secondConnect)
+		} finally {
+			await stop(client, server)
+		}
+	}
+
+	/** Holds the next `put` of `store`; `exposed`: the packet is readable meanwhile. */
+	function holdNextPut(store: mqtt.Store, exposed = false) {
+		const { put } = store
+		return new Promise<() => void>((resolve) => {
+			store.put = (packet, cb) => {
+				store.put = put
+				if (exposed) {
+					store.put(packet, () => {})
+				}
+				resolve(() => (exposed ? cb() : store.put(packet, cb)))
+				return store
+			}
+		})
+	}
+
+	/** Long enough for a packet written now to reach the local server. */
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 50))
+
+	for (const protocolVersion of [4, 5] as const) {
+		for (const when of ['before the CONNECT', 'before the CONNACK']) {
+			it(
+				`sends a publish stored ${when} of a new connection after the CONNACK, protocolVersion ${protocolVersion}`,
+				testOptions,
+				() => {
+					const store = new mqtt.Store()
+					return runReconnect(
+						{ outgoingStore: store, protocolVersion },
+						async (client, events, secondConnect) => {
+							const held = holdNextPut(store)
+							const sent = publish(client, 'a', 'm1', { qos: 1 })
+							const finishPut = await held
+							if (when === 'before the CONNECT') {
+								client.once('close', finishPut)
+							}
+							client.stream.destroy()
+							const sendConnack = await secondConnect
+							if (when === 'before the CONNACK') {
+								finishPut()
+							}
+							await settle()
+							sendConnack()
+							// not "Session lost": it was never sent
+							assert.isNotOk(await sent)
+							assert.deepEqual(events, ['connack', 'm1'])
+							assert.deepEqual(client.outgoing, {})
+						},
+					)
+				},
+			)
+		}
+	}
+
+	it(
+		'checks a publish stored before the CONNACK of a new connection against its limits',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store },
+				async (client, events, secondConnect) => {
+					const held = holdNextPut(store)
+					const refused = publish(client, 'a', 'm1', { qos: 1 })
+					const finishPut = await held
+					client.stream.destroy()
+					const sendConnack = await secondConnect
+					finishPut()
+					sendConnack()
+					assert.match(
+						(await refused)?.message,
+						/QoS 1 exceeds the server Maximum QoS 0/,
+					)
+					assert.deepEqual(events, ['connack'])
+				},
+				{ maximumQoS: 0 },
+			)
+		},
+	)
+
+	it(
+		'sends a publish once when the replay finds it before its put calls back',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store },
+				async (client, events, secondConnect) => {
+					const held = holdNextPut(store, true)
+					const sent = publish(client, 'a', 'm1', { qos: 1 })
+					const finishPut = await held
+					client.stream.destroy()
+					const sendConnack = await secondConnect
+					sendConnack()
+					assert.isNotOk(await sent)
+					finishPut()
+					await publish(client, 'a', 'm2', { qos: 1 })
+					assert.deepEqual(events, ['connack', 'm1', 'm2'])
+				},
+			)
+		},
+	)
+
+	it(
+		'does not write a PUBREL before the CONNACK of a new connection',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				// 3.1.1 sends the PUBREL again whatever Session Present says
+				{ outgoingStore: store, protocolVersion: 4 },
+				async (client, events, secondConnect) => {
+					const sent = publish(client, 'a', 'm1', { qos: 2 })
+					// the next `put` is the one of the PUBREL
+					const finishPut = await holdNextPut(store)
+					client.stream.destroy()
+					const sendConnack = await secondConnect
+					finishPut()
+					await settle()
+					sendConnack()
+					assert.isNotOk(await sent)
+					assert.deepEqual(events, ['connack', 'pubrel'])
+				},
+			)
+		},
+	)
 })

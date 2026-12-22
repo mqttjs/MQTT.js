@@ -84,7 +84,12 @@ export default class TopicAliasSend {
 	 * @returns {String} - if mapped topic exists return topic, otherwise return undefined
 	 */
 	getTopicByAlias(alias: number): string {
-		return this.getReservedTopic(alias) ?? this.aliasToTopic.get(alias)
+		return this.getReservedTopic(alias) ?? this.getWrittenTopic(alias)
+	}
+
+	/** Topic the server resolves the alias to, once it has read what was written */
+	getWrittenTopic(alias: number): string | undefined {
+		return this.aliasToTopic.get(alias)
 	}
 
 	/** Topic of an alias whose PUBLISH is not written yet, see `reserve` */
