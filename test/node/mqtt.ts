@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { describe, it } from 'node:test'
 import mqtt, { type IClientOptions } from '../../src'
+import { formatUrlHost } from '../../src/lib/shared'
 import 'should'
 
 describe('mqtt', () => {
@@ -112,6 +113,29 @@ describe('mqtt', () => {
 			c.options.should.not.have.property('path')
 			c.options.should.have.property('host', '::1')
 			c.end((err) => done(err))
+		})
+
+		it('should handle IPv6 addresses in WebSocket URL without throwing Invalid URL (issue #1569)', function _test(t, done) {
+			const c = mqtt.connect('ws://[::1]:8883')
+
+			c.should.be.instanceOf(mqtt.MqttClient)
+			c.stream['url'].should.equal('ws://[::1]:8883/')
+			c.end(true, (err) => done(err))
+		})
+
+		it('should handle IPv6 host in options for WebSocket URL without throwing Invalid URL', function _test(t, done) {
+			const c = mqtt.connect({ host: '::1', port: 8883, protocol: 'ws' })
+
+			c.should.be.instanceOf(mqtt.MqttClient)
+			c.stream['url'].should.equal('ws://[::1]:8883/')
+			c.end(true, (err) => done(err))
+		})
+
+		it('should bracket only bare IPv6 hosts in URLs', () => {
+			formatUrlHost('::1').should.equal('[::1]')
+			formatUrlHost('[::1]').should.equal('[::1]')
+			formatUrlHost('127.0.0.1').should.equal('127.0.0.1')
+			formatUrlHost('example.com').should.equal('example.com')
 		})
 
 		it('should return an MqttClient with username and password options set', function _test(t, done) {
