@@ -1387,6 +1387,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// an encoder refusal is permanent: a retry would send the same CONNECT
+		try {
+			mqttPacket.generate(connectPacket, this.options)
+		} catch (err) {
+			this.log('connect :: refused, %s', err.message)
+			this._stopReconnecting()
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() => this.emit('error', err))
+			return this
+		}
+
 		// avoid message queue
 		this._writePacket(connectPacket)
 
@@ -2465,6 +2477,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		} else {
 			this.log('_setupReconnect :: doing nothing...')
 		}
+	}
+
+	/** A refusal no retry can fix: arm no reconnect until `connect()`/`reconnect()`. */
+	private _stopReconnecting() {
+		this.reconnectSuppressed = true
+		this.reconnecting = false
 	}
 
 	/**
