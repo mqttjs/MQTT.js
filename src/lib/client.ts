@@ -371,6 +371,8 @@ export interface IClientOptions extends ISecureClientOptions {
 			| 'ssl'
 			| 'wx'
 			| 'wxs'
+		/** Websocket `path` or Unix socket path for this server. Defaults to the top-level `path` */
+		path?: string
 	}>
 	/**
 	 * true, set to false to disable re-subscribe functionality
