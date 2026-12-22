@@ -2263,16 +2263,15 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const hasOutgoing = Object.keys(this.outgoing).length > 0
-
-		// a forced or offline end sends no DISCONNECT, but the client may still
-		// connect while `outgoing` drains
+		// with requests in flight, a client still connecting sends the
+		// DISCONNECT after its CONNACK
+		const maySendDisconnect = !force && (this.connected || hasOutgoing)
 		const refusal =
-			!force && (this.connected || hasOutgoing)
-				? this._overlongPropertyError(
-						'Disconnect',
-						(opts as Partial<IDisconnectPacket>)?.properties,
-					)
-				: undefined
+			maySendDisconnect &&
+			this._overlongPropertyError(
+				'Disconnect',
+				(opts as Partial<IDisconnectPacket>)?.properties,
+			)
 		if (refusal) {
 			this.log('end :: refused, %s', refusal.message)
 			if (cb === this.noop) {

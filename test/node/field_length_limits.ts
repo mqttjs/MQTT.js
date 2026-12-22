@@ -618,7 +618,7 @@ describe('field length limits', () => {
 	)
 
 	it(
-		'connects with an authPacket over 65535 bytes when no Authentication Method makes it sent',
+		'connects with an overlong authPacket that is never sent, as no Authentication Method is set',
 		{ timeout: 5000 },
 		async () => {
 			const { received, close } = broker(ports.PORTAND403)
