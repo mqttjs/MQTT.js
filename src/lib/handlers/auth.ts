@@ -21,11 +21,7 @@ const PROTOCOL_ERROR = 130
  * the packets an attacker packed behind the offending AUTH would still be run
  * against the stream we just destroyed.
  */
-const rejectAuth = (
-	client: MqttClient,
-	error: ErrorWithReasonCode,
-	pump?: PacketPump,
-) => {
+const rejectAuth = (client: MqttClient, error: Error, pump?: PacketPump) => {
 	client.log('handleAuth :: %s', error.message)
 	pump?.discardParsedPackets()
 	// `client.handleAuth` is application-overridable and answers through a
@@ -134,6 +130,15 @@ const handleAuth = (
 						),
 						pump,
 					)
+					return
+				}
+
+				const refusal = client['_overlongPropertyError'](
+					'Auth',
+					packet2.properties,
+				)
+				if (refusal) {
+					rejectAuth(client, refusal, pump)
 					return
 				}
 
