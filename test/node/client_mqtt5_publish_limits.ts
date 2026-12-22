@@ -1195,6 +1195,47 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 	)
 
 	it(
+		'keeps the alias of overlapping publishes that set it to the same topic',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const opts = { qos: 1, properties: { topicAlias: 1 } } as const
+				await Promise.all([
+					publish(client, 'a', 'm1', opts),
+					publish(client, 'a', 'm2', opts),
+				])
+				assert.deepEqual(
+					publishes.map((p) => p.properties?.topicAlias),
+					[1, 1],
+				)
+			}),
+	)
+
+	it(
+		'checks the size of an alias-only publish again when its topic is restored',
+		testOptions,
+		() =>
+			run(
+				{},
+				{ topicAliasMaximum: 1, maximumPacketSize: 64 },
+				async (client, publishes) => {
+					const properties = { topicAlias: 1 }
+					await publish(client, 'x'.repeat(30), 'm1', {
+						qos: 1,
+						properties,
+					})
+					const refused = publish(client, '', 'y'.repeat(40), {
+						qos: 1,
+						properties,
+					})
+					client.publish('b', 'q0', { properties })
+					assert.match((await refused)?.message, /packet size/)
+					assert.lengthOf(publishes, 2)
+				},
+			),
+	)
+
+	it(
 		'forgets an app-set alias once an automatic one has replaced it',
 		testOptions,
 		() =>
@@ -1515,8 +1556,8 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 	}
 
 	/**
-	 * Runs `test` on a client with `clean: false`, against a server that keeps
-	 * no session. `events` has the packets after the first connection, in order.
+	 * Runs `test` on a client with `clean: false`, against a server that loses
+	 * the session of the first connection, and only that one. `events` has the packets after the first connection, in order.
 	 * The server never acks on the first one, and answers the second CONNECT
 	 * only when `sendConnack` is called.
 	 */
@@ -1541,7 +1582,7 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 				serverClient.connack({
 					reasonCode: 0,
 					returnCode: 0,
-					sessionPresent: false,
+					sessionPresent: connections > 2,
 					properties,
 				})
 			serverClient.on('error', () => {})
@@ -1757,6 +1798,130 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 	}
 
 	it(
+		'leaves the stored copy marked as sent when its put ends after a drop',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store, reconnectPeriod: 0 },
+				async (client, _events, secondConnect) => {
+					const { incomingStore, outgoingStore } = client
+					const drop = () =>
+						new Promise<void>((resolve) => {
+							client.once('close', () => resolve())
+							client.stream.destroy()
+						})
+					await drop()
+					publish(client, 'a', 'm1', { qos: 1 })
+					const held = holdNextPut(store, true)
+					client.reconnect({ incomingStore, outgoingStore })
+					;(await secondConnect)()
+					const finishPut = await held
+					await drop()
+					const put = sinon.spy(store, 'put')
+					finishPut()
+					await settle()
+					// writing while offline would store it again with DUP 0
+					assert.isFalse(put.called)
+				},
+			)
+		},
+	)
+
+	/** Holds the next `del` of `store`. */
+	function holdNextDel(store: mqtt.Store) {
+		const { del } = store
+		return new Promise<() => void>((resolve) => {
+			store.del = (packet, cb) => {
+				store.del = del
+				resolve(() => store.del(packet, cb))
+				return store
+			}
+		})
+	}
+
+	it(
+		'does not replay a lost publish that the store is still deleting',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store },
+				async (client, events, secondConnect) => {
+					const lost = publish(client, 'a', 'm1', { qos: 1 })
+					const held = holdNextDel(store)
+					client.stream.destroy()
+					;(await secondConnect)()
+					const finishDel = await held
+					const reconnected = connected(client)
+					client.stream.destroy()
+					await reconnected
+					await publish(client, 'a', 'm2', { qos: 1 })
+					const ended = client.endAsync()
+					finishDel()
+					assert.match((await lost)?.message, /Session lost/)
+					await ended
+					assert.deepEqual(events, ['connack', 'connack', 'm2'])
+				},
+			)
+		},
+	)
+
+	it(
+		'end() finishes when the replay drops the last pending publish',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				{ outgoingStore: store },
+				async (client, _events, secondConnect) => {
+					const lost = publish(client, 'a', 'm1', { qos: 1 })
+					const held = holdNextDel(store)
+					client.stream.destroy()
+					;(await secondConnect)()
+					const finishDel = await held
+					const ended = client.endAsync()
+					finishDel()
+					assert.match((await lost)?.message, /Session lost/)
+					await ended
+				},
+			)
+		},
+	)
+
+	it(
+		'does not fail a new publish with the late error of an old store',
+		testOptions,
+		async () => {
+			const store = new mqtt.Store()
+			let failPut: () => void
+			store.put = (_packet, cb) => {
+				failPut = () => cb(new Error('disk full'))
+				return store
+			}
+			const { server, client } = await start({ outgoingStore: store })
+			try {
+				await connected(client)
+				publish(client, 'a', 'm1', { qos: 1 })
+				const oldId = client.getLastMessageId()
+				await client.endAsync(true)
+				const reconnected = connected(client)
+				client.reconnect({
+					incomingStore: new mqtt.Store(),
+					outgoingStore: new mqtt.Store(),
+				})
+				await reconnected
+				const next = publish(client, 'a', 'm2', { qos: 1 })
+				assert.strictEqual(client.getLastMessageId(), oldId)
+				failPut()
+				assert.isNotOk(await next)
+			} finally {
+				await stop(client, server)
+			}
+		},
+	)
+
+	it(
 		'keeps the message id of a lost publish until the store has deleted it',
 		testOptions,
 		() => {
@@ -1769,14 +1934,7 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 				async (client, events, secondConnect) => {
 					const lost = publish(client, 'a', 'm1', { qos: 1 })
 					const lostId = client.getLastMessageId()
-					const { del } = store
-					const delStarted = new Promise<() => void>((resolve) => {
-						store.del = (packet, cb) => {
-							store.del = del
-							resolve(() => store.del(packet, cb))
-							return store
-						}
-					})
+					const delStarted = holdNextDel(store)
 					client.stream.destroy()
 					;(await secondConnect)()
 					const finishDel = await delStarted
