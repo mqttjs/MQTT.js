@@ -1704,41 +1704,57 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 		},
 	)
 
-	it(
-		'sends a publish whose replay was cut off before it was written',
-		testOptions,
-		() => {
-			const store = new mqtt.Store()
-			return runReconnect(
-				{ outgoingStore: store, reconnectPeriod: 0 },
-				async (client, events, secondConnect) => {
-					const { incomingStore, outgoingStore } = client
-					const reconnect = () =>
-						client.reconnect({ incomingStore, outgoingStore })
-					const closed = () =>
-						new Promise<void>((resolve) => {
-							client.once('close', () => resolve())
-						})
-					let down = closed()
-					client.stream.destroy()
-					await down
-					const sent = publish(client, 'a', 'm1', { qos: 1 })
-					// the replay marks the stored copy as sent before it writes it
-					const held = holdNextPut(store, true)
-					reconnect()
-					;(await secondConnect)()
-					const finishPut = await held
-					down = closed()
-					client.stream.destroy()
-					await down
-					reconnect()
-					assert.isNotOk(await sent)
-					finishPut()
-					assert.include(events, 'm1')
-				},
-			)
-		},
-	)
+	for (const when of ['before the next replay', 'after its PUBCOMP']) {
+		it(
+			`sends a publish once when the put of a cut-off replay ends ${when}`,
+			testOptions,
+			() => {
+				const store = new mqtt.Store()
+				return runReconnect(
+					{ outgoingStore: store, reconnectPeriod: 0 },
+					async (client, events, secondConnect) => {
+						const { incomingStore, outgoingStore } = client
+						const reconnect = () =>
+							client.reconnect({ incomingStore, outgoingStore })
+						const drop = () =>
+							new Promise<void>((resolve) => {
+								client.once('close', () => resolve())
+								client.stream.destroy()
+							})
+						await drop()
+						const sent = publish(client, 'a', 'm1', { qos: 2 })
+						// the replay marks the stored copy as sent before it writes it
+						const held = holdNextPut(store, true)
+						reconnect()
+						;(await secondConnect)()
+						const finishPut = await held
+						await drop()
+						if (when === 'before the next replay') {
+							const { createStream } = store
+							store.createStream = () => {
+								store.createStream = createStream
+								finishPut()
+								return store.createStream()
+							}
+						}
+						reconnect()
+						assert.isNotOk(await sent)
+						if (when === 'after its PUBCOMP') {
+							finishPut()
+						}
+						await publish(client, 'a', 'm2', { qos: 1 })
+						assert.deepEqual(events, [
+							'connack',
+							'connack',
+							'm1',
+							'pubrel',
+							'm2',
+						])
+					},
+				)
+			},
+		)
+	}
 
 	it(
 		'keeps the message id of a lost publish until the store has deleted it',

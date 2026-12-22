@@ -3688,11 +3688,26 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			)
 			return
 		}
+		const { messageId } = packet
+		const { stream } = this
+		const entry = this.outgoing[messageId]
 		this.outgoingStore.put({ ...packet, dup: true }, (err) => {
+			if (
+				!this.connected ||
+				this.stream !== stream ||
+				this.outgoing[messageId] !== entry
+			) {
+				// the replay of the next connection sends it, or already did
+				this.log(
+					'_sendNeverSentPacket :: connection changed, messageId %d waits for the replay',
+					messageId,
+				)
+				return
+			}
 			if (err) {
 				this.log(
 					'_sendNeverSentPacket :: put error for messageId %d, sending anyway: %o',
-					packet.messageId,
+					messageId,
 					err,
 				)
 			}
