@@ -1188,8 +1188,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// `connect()`/`reconnect()` can run before it fires.
 		this._serverProperties = undefined
 
-		// end() closed the stores, whether or not a reconnect was pending
-		if (this.disconnected) {
+		if (this.disconnected && !this.reconnecting) {
 			this._openStores()
 		}
 
@@ -2220,6 +2219,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		this._clearReconnect()
+		// end() cancels a pending reconnect, so a later connect() reopens the stores
+		this.reconnecting = false
 
 		this.disconnecting = true
 
