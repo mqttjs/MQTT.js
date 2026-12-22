@@ -138,6 +138,15 @@ describe('mqtt', () => {
 			formatUrlHost('example.com').should.equal('example.com')
 		})
 
+		it('should percent-encode the IPv6 zone ID separator in URLs (issue #2158)', () => {
+			// RFC 6874 section 2: the zone separator % must appear as %25.
+			formatUrlHost('fe80::1%eth0').should.equal('[fe80::1%25eth0]')
+			formatUrlHost('[fe80::1%eth0]').should.equal('[fe80::1%25eth0]')
+			// Already-encoded separator must not be encoded twice.
+			formatUrlHost('fe80::1%25eth0').should.equal('[fe80::1%25eth0]')
+			formatUrlHost('[fe80::1%25eth0]').should.equal('[fe80::1%25eth0]')
+		})
+
 		it('should return an MqttClient with username and password options set', function _test(t, done) {
 			const c = mqtt.connect('mqtt://user@localhost:1883')
 
