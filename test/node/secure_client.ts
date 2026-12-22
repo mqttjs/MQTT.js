@@ -2,13 +2,16 @@ import path from 'path'
 import fs from 'fs'
 import dns from 'dns'
 import net from 'net'
+import os from 'os'
+import { pipeline } from 'stream'
 import { assert } from 'chai'
-import { describe, it, after } from 'node:test'
+import { describe, it, after, afterEach } from 'node:test'
 import mqtt, { type IClientOptions } from '../../src'
 import abstractClientTests from './abstract_client'
 import { MqttSecureServer, type MqttServerListener } from './server'
 import 'should'
 import getPorts from './helpers/port_list'
+import MockServer5 from './helpers/socks5_server'
 
 const ports = getPorts(5)
 
@@ -108,11 +111,66 @@ describe('MqttSecureClient', () => {
 		if (sniServer.listening) {
 			sniServer.close()
 		}
-
-		process.exit(0)
 	})
 
 	abstractClientTests(server, config, ports)
+
+	describe('through a SOCKS proxy', () => {
+		let proxy: MockServer5
+
+		afterEach(() => proxy?.destroy())
+
+		// Relays the one proxied connection to the TLS server on `port`.
+		async function startProxy(): Promise<string> {
+			proxy = new MockServer5()
+			const proxyPort = await proxy.start()
+			proxy.connect.then((socket) => {
+				const upstream = net.connect(port, '127.0.0.1')
+				pipeline(socket, upstream, socket, () => {})
+			})
+			// socks5h: the proxy gets the name, so a `::1`-first localhost can't
+			// produce an IPv6 address the mock does not parse
+			return `socks5h://localhost:${proxyPort}`
+		}
+
+		it('should validate the CA of a broker given by hostname', async () => {
+			const client = mqtt.connect(`mqtts://localhost:${port}`, {
+				ca: [fs.readFileSync(CERT)],
+				rejectUnauthorized: true,
+				reconnectPeriod: 0,
+				socksProxy: await startProxy(),
+			})
+
+			await new Promise<void>((resolve, reject) => {
+				client.once('error', reject)
+				client.once('connect', () => resolve())
+			}).finally(() => client.end(true))
+		})
+
+		it('should check the certificate of a broker given by IP against that IP', async () => {
+			// CERT is valid for localhost only, so 127.0.0.1 must be rejected.
+			const client = mqtt.connect(`mqtts://127.0.0.1:${port}`, {
+				ca: [fs.readFileSync(CERT)],
+				rejectUnauthorized: true,
+				reconnectPeriod: 0,
+				socksProxy: await startProxy(),
+			})
+
+			const err = await new Promise<Error>((resolve, reject) => {
+				client.once('error', resolve)
+				client.once('connect', () =>
+					reject(
+						new Error('accepted a localhost cert for 127.0.0.1'),
+					),
+				)
+			}).finally(() => client.end(true))
+
+			assert.strictEqual(
+				(err as NodeJS.ErrnoException).code,
+				'ERR_TLS_CERT_ALTNAME_INVALID',
+			)
+		})
+	})
 
 	describe('with secure parameters', () => {
 		it('should validate successfully the CA', function _test(t, done) {
@@ -385,6 +443,71 @@ describe('MqttSecureClient', () => {
 				},
 				done,
 			)
+		})
+
+		it('should connect to the unix socket of mqtts+unix', function _test(t, done) {
+			const socketPath =
+				process.platform === 'win32'
+					? `\\\\.\\pipe\\mqttjs-tls-${process.pid}`
+					: path.join(os.tmpdir(), `mqttjs-tls-${process.pid}.sock`)
+			if (process.platform !== 'win32') {
+				fs.rmSync(socketPath, { force: true })
+			}
+			let servedByUnixServer = false
+			const unixServer = new MqttSecureServer(
+				{
+					key: fs.readFileSync(KEY),
+					cert: fs.readFileSync(CERT),
+				},
+				(serverClient) => {
+					serverClient.on('connect', () => {
+						servedByUnixServer = true
+						serverClient.connack({ returnCode: 0 })
+					})
+				},
+			)
+			const finish = (err?: Error) => {
+				unixServer.close(() => done(err))
+			}
+			unixServer.listen(socketPath, () => {
+				const client = mqtt.connect({
+					protocol: 'mqtts+unix',
+					path: socketPath,
+					rejectUnauthorized: false,
+					reconnectPeriod: 0,
+				})
+
+				client.once('error', (err) => {
+					client.end(true, () => finish(err))
+				})
+
+				client.once('connect', () => {
+					assert.isTrue(
+						servedByUnixServer,
+						'CONNACK not from the socket',
+					)
+					client.end((err) => finish(err))
+				})
+			})
+		})
+
+		it('should drop a websocket path when servers switches to mqtts', function _test(t, done) {
+			// connect() keeps `path` for ws, then `servers` connects over mqtts
+			const client = mqtt.connect({
+				protocol: 'wss',
+				path: '/mqtt',
+				servers: [{ protocol: 'mqtts', host: 'localhost', port }],
+				rejectUnauthorized: false,
+				reconnectPeriod: 0,
+			} as IClientOptions)
+
+			client.once('error', (err) => {
+				client.end(true, () => done(err))
+			})
+
+			client.once('connect', () => {
+				client.end((err) => done(err))
+			})
 		})
 
 		it('should validate the certificate against an explicit servername', function _test(t, done) {
