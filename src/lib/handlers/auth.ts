@@ -133,12 +133,12 @@ const handleAuth = (
 					return
 				}
 
-				const overlong = client['_overlongPropertyError'](
+				const refusal = client['_overlongPropertyError'](
 					'Auth',
 					packet2.properties,
 				)
-				if (overlong) {
-					rejectAuth(client, overlong, pump)
+				if (refusal) {
+					rejectAuth(client, refusal, pump)
 					return
 				}
 

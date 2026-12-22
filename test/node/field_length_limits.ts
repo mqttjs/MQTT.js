@@ -490,6 +490,157 @@ describe('field length limits', () => {
 	)
 
 	it(
+		'emits the error of a refused DISCONNECT when end() has no callback',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			try {
+				await once(client, 'connect')
+				const errored = once<Error>(client, 'error')
+				client.end({ properties: { reasonString: overlong } })
+				assert.strictEqual(
+					(await errored).message,
+					'Disconnect refused: properties.reasonString must not exceed 65535 bytes',
+				)
+				assert.isTrue(client.connected)
+				assert.deepEqual(received, ['connect 0'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	for (const [label, protocolVersion, force, packets] of [
+		['a forced end()', 5, true, ['connect 0']],
+		['an MQTT 3.1.1 end()', 4, false, ['connect 0', 'disconnect']],
+	] as const) {
+		it(
+			`closes on ${label} with a property over 65535 bytes, which is not encoded`,
+			{ timeout: 5000 },
+			async () => {
+				const { received, close } = broker(ports.PORTAND403)
+				const client = mqtt.connect({
+					port: ports.PORTAND403,
+					protocolVersion,
+					reconnectPeriod: 0,
+				})
+				try {
+					await once(client, 'connect')
+					assert.notExists(
+						await callbackError((cb) =>
+							client.end(
+								force,
+								{ properties: { reasonString: overlong } },
+								cb,
+							),
+						),
+					)
+					assert.isFalse(client.connected)
+					assert.deepEqual(received, [...packets])
+				} finally {
+					await new Promise((resolve) => client.end(true, resolve))
+					await close()
+				}
+			},
+		)
+	}
+
+	it(
+		'closes an offline client on end() with a property over 65535 bytes, as no DISCONNECT is sent',
+		{ timeout: 5000 },
+		async () => {
+			const client = mqtt.connect({
+				port: NO_BROKER,
+				protocolVersion: 5,
+				reconnectPeriod: 50,
+			})
+			client.on('error', () => {})
+			await once(client, 'close')
+			assert.notExists(
+				await callbackError((cb) =>
+					client.end({ properties: { reasonString: overlong } }, cb),
+				),
+			)
+			assert.isTrue(client.disconnecting)
+			assert.notExists(client['reconnectTimer'])
+		},
+	)
+
+	it(
+		'refuses an offline end() with a property over 65535 bytes while a publish is in flight, and reconnects',
+		{ timeout: 5000 },
+		async () => {
+			let connections = 0
+			const server = new MqttServer((serverClient) => {
+				connections++
+				serverClient.on('connect', () => {
+					serverClient.connack({ reasonCode: 0 })
+				})
+				serverClient.on('publish', (packet) => {
+					if (connections === 1) {
+						serverClient.stream.destroy()
+					} else {
+						serverClient.puback({ messageId: packet.messageId })
+					}
+				})
+			}).listen(ports.PORTAND403)
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				protocolVersion: 5,
+				reconnectPeriod: 100,
+			})
+			try {
+				await once(client, 'connect')
+				const published = callbackError((cb) =>
+					client.publish('t', 'x', { qos: 1 }, cb),
+				)
+				await once(client, 'close')
+				const err = await callbackError((cb) =>
+					client.end({ properties: { reasonString: overlong } }, cb),
+				)
+				assert.strictEqual(
+					err?.message,
+					'Disconnect refused: properties.reasonString must not exceed 65535 bytes',
+				)
+				assert.notExists(await published)
+				assert.strictEqual(connections, 2)
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await new Promise((resolve) => server.close(resolve))
+			}
+		},
+	)
+
+	it(
+		'connects with an authPacket over 65535 bytes when no Authentication Method makes it sent',
+		{ timeout: 5000 },
+		async () => {
+			const { received, close } = broker(ports.PORTAND403)
+			const client = mqtt.connect({
+				port: ports.PORTAND403,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+				authPacket: {
+					properties: { authenticationData: Buffer.alloc(0x10000) },
+				} as any,
+			})
+			try {
+				await once(client, 'connect')
+				assert.deepEqual(received, ['connect 0'])
+			} finally {
+				await new Promise((resolve) => client.end(true, resolve))
+				await close()
+			}
+		},
+	)
+
+	it(
 		'refuses an AUTH from handleAuth with a property over 65535 bytes, without writing it',
 		{ timeout: 5000 },
 		async () => {
