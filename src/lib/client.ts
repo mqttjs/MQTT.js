@@ -371,6 +371,8 @@ export interface IClientOptions extends ISecureClientOptions {
 			| 'ssl'
 			| 'wx'
 			| 'wxs'
+		/** Websocket `path` or Unix socket path for this server. Defaults to the top-level `path` */
+		path?: string
 	}>
 	/**
 	 * true, set to false to disable re-subscribe functionality
@@ -435,7 +437,8 @@ export interface IClientOptions extends ISecureClientOptions {
 	 */
 	clean?: boolean
 	/**
-	 *  60 seconds, set to 0 to disable
+	 *  60 seconds, set to 0 to disable. An MQTT 5 broker's Server Keep Alive
+	 *  overrides it, 0 included: see `MqttClient.keepalive`
 	 */
 	keepalive?: number
 	/**
@@ -1684,7 +1687,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @param {Object} [opts] - optional subscription options, includes:
 	 *    {Number} qos - subscribe qos level
 	 * @param {Function} [callback] - function(err, granted){} where:
-	 *    {Error} err - subscription error (none at the moment!)
+	 *    {Error} err - subscription error, if any
 	 *    {Array} granted - array of {topic: 't', qos: 0}
 	 * @returns {MqttClient} this - for chaining
 	 * @api public
@@ -1755,7 +1758,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// validate topics
 		const invalidTopic = validations.validateTopics(topicsList)
 		if (invalidTopic !== null) {
-			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			setImmediate(callback, new Error(`Invalid topic '${invalidTopic}'`))
 			return this
 		}
 
@@ -1855,6 +1858,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			setImmediate(
 				callback,
 				new Error(`Invalid qos for topic ${invalidQos.topic}`),
+			)
+			return this
+		}
+
+		// [MQTT-3.8.3-4] No Local on a Shared Subscription is a Protocol Error.
+		// parseSub sets nl only on MQTT 5, so this needs no version check.
+		const sharedNoLocal = subs.find(
+			(sub) => sub.nl && sub.topic.startsWith('$share/'),
+		)
+		if (sharedNoLocal) {
+			setImmediate(
+				callback,
+				new Error(
+					'No Local is not allowed on shared subscription ' +
+						sharedNoLocal.topic,
+				),
 			)
 			return this
 		}
@@ -2068,7 +2087,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		const invalidTopic = validations.validateTopics(topic)
 		if (invalidTopic !== null) {
-			setImmediate(callback, new Error(`Invalid topic ${invalidTopic}`))
+			setImmediate(callback, new Error(`Invalid topic '${invalidTopic}'`))
 			return this
 		}
 
@@ -2170,7 +2189,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @returns {MqttClient} this - for chaining
 	 * @param {Boolean} force - do not wait for all in-flight messages to be acked
 	 * @param {Object} opts - added to the disconnect packet
-	 * @param {Function} cb - called when the client has been closed
+	 * @param {Function} cb - called when the client has been closed, or with an
+	 * error when `opts` is refused and the client stays open
 	 *
 	 * @api public
 	 */
@@ -2208,6 +2228,33 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const closeStores = () => {
+			// a subscribe or unsubscribe made after the stream closed saw no
+			// 'close' event to flush it
+			this._flushVolatile()
+
+			// A forced end keeps the publish callers for a later `reconnect()`.
+			if (!force) {
+				// Settle the publish callers; the packets stay in the outgoing
+				// store, which keeps them if it is not clean.
+				const publishCallbacks: PacketCallback[] = []
+				for (const messageId in this.outgoing) {
+					publishCallbacks.push(this.outgoing[messageId].cb)
+					delete this.outgoing[messageId]
+				}
+				this.log(
+					'end :: closeStores: settling %d unacked messages',
+					publishCallbacks.length,
+				)
+				for (const callback of publishCallbacks) {
+					// unlike `client disconnecting`, the message may still be delivered
+					callback(
+						new Error(
+							'client disconnected before the message was acknowledged',
+						),
+					)
+				}
+			}
+
 			this.log('end :: closeStores: closing incoming and outgoing stores')
 			this.disconnected = true
 			this._incomingQoS2Ids.clear()
@@ -2261,26 +2308,67 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// An opening connection can drain subscriptions unless a stored
+		// publish is ahead of them: store replay stops when disconnecting.
+		const pending = Object.values(this.outgoing)
+		const openingWithRequests =
+			!force &&
+			!this.connected &&
+			this.stream &&
+			!this._closedStreams.has(this.stream) &&
+			pending.length > 0 &&
+			pending.every((request) => request.volatile)
+		const refusal =
+			!force &&
+			(this.connected || openingWithRequests) &&
+			this._overlongPropertyError(
+				'Disconnect',
+				(opts as Partial<IDisconnectPacket>)?.properties,
+			)
+		if (this.connected && refusal) {
+			this.log('end :: refused, %s', refusal.message)
+			if (cb === this.noop) {
+				setImmediate(() => this.emit('error', refusal))
+			} else {
+				setImmediate(cb, refusal)
+			}
+			return this
+		}
+
 		this._clearReconnect()
 
 		this.disconnecting = true
 
-		// No connection is left to acknowledge queued requests, so fail them now.
-		if (this._closedStreams.has(this.stream)) {
-			this._flushVolatile()
-		}
-
-		if (!force && Object.keys(this.outgoing).length > 0) {
-			// wait 10ms, just to be sure we received all of it
+		// Before CONNACK an invalid DISCONNECT cannot be sent. Close now.
+		const canDrain = this.connected || (openingWithRequests && !refusal)
+		if (!force && canDrain && pending.length > 0) {
 			this.log(
-				'end :: (%s) :: calling finish in 10ms once outgoing is empty',
+				'end :: (%s) :: waiting for %d acks or the connection to close',
 				this.options.clientId,
+				pending.length,
 			)
-			this.once('outgoingEmpty', setTimeout.bind(null, finish, 10))
+			// whichever fires first cancels the other
+			const onOutgoingEmpty = () => {
+				this.removeListener('close', onClose)
+				// wait 10ms, just to be sure we received all of it
+				setTimeout(finish, 10)
+			}
+			const onClose = () => {
+				this.log(
+					'end :: connection closed, not waiting for %d acks',
+					Object.keys(this.outgoing).length,
+				)
+				this.removeListener('outgoingEmpty', onOutgoingEmpty)
+				finish()
+			}
+			this.once('outgoingEmpty', onOutgoingEmpty)
+			this.once('close', onClose)
 		} else {
 			this.log(
-				'end :: (%s) :: immediately calling finish',
+				'end :: (%s) :: immediately calling finish (connected: %s, unacked: %d)',
 				this.options.clientId,
+				this.connected,
+				Object.keys(this.outgoing).length,
 			)
 			finish()
 		}
@@ -2489,6 +2577,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _reconnect() {
 		this.log('_reconnect: emitting reconnect to client')
 		this.emit('reconnect')
+		// a 'reconnect' listener may have called end()
+		if (this.disconnecting) {
+			this.log(
+				'_reconnect: end() called from reconnect listener, aborting',
+			)
+			return
+		}
 		// a destroyed stream can still report `connected` until its async 'close'
 		if (this.connected && !this.stream.destroyed) {
 			this.end(() => {
@@ -2518,6 +2613,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			if (!this.reconnecting) {
 				this.log('_setupReconnect :: emit `offline` state')
 				this.emit('offline')
+				// an 'offline' listener may have called end()
+				if (this.disconnecting) {
+					this.log('_setupReconnect :: ended while going offline')
+					return
+				}
 				this.log('_setupReconnect :: set `reconnecting` to `true`')
 				this.reconnecting = true
 			}
@@ -2761,7 +2861,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
-	/** Name of the first CONNECT field that `isOverlong`. */
+	/** Name of the first field that `isOverlong` in the CONNECT or the AUTH sent after it. */
 	private _overlongConnectField(packet: IConnectPacket): string | undefined {
 		const fields = {
 			clientId: packet.clientId,
@@ -2780,8 +2880,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		return (
 			overlongProperty(packet.properties, 'properties') ||
-			overlongProperty(packet.will?.properties, 'will.properties')
+			overlongProperty(packet.will?.properties, 'will.properties') ||
+			// `connect()` sends the AUTH only with an Authentication Method
+			(packet.properties?.authenticationMethod &&
+				overlongProperty(
+					this.options.authPacket?.properties,
+					'authPacket.properties',
+				))
 		)
+	}
+
+	private _overlongPropertyError(
+		packet: 'Auth' | 'Disconnect',
+		properties: Record<string, any> | undefined,
+	): Error | undefined {
+		const overlong = this._overlongField(undefined, properties)
+		return overlong ? overlongError(packet, overlong) : undefined
 	}
 
 	/** Name of the first topic or MQTT 5 property that `isOverlong`. */
@@ -2801,8 +2915,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	}
 
 	/**
-	 * Checks an outgoing PUBLISH: field lengths, then for MQTT 5 the server
-	 * CONNACK limits. Runs again when a stored publish is replayed.
+	 * Checks an outgoing PUBLISH: field lengths and wildcards, then for MQTT 5
+	 * the server CONNACK limits. Runs again when a stored publish is replayed.
 	 */
 	private _checkOutgoingPublish(packet: Packet): Error | undefined {
 		if (packet.cmd !== 'publish') {
@@ -2811,6 +2925,16 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const overlong = this._overlongField(packet.topic, packet.properties)
 		if (overlong) {
 			return overlongError('Publish', overlong)
+		}
+		// [MQTT-3.3.2-2]: a Topic Name must not contain wildcards
+		const { topic } = packet
+		if (
+			typeof topic === 'string' &&
+			(topic.includes('+') || topic.includes('#'))
+		) {
+			return new Error(
+				'Publish refused: Topic Name must not contain wildcard characters',
+			)
 		}
 		if (this.options.protocolVersion !== 5) {
 			return undefined
@@ -3069,6 +3193,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				: null
 			this.outgoingStore.put(storePacket, (err) => {
 				if (err) {
+					// not stored: end() must not settle this publish again
+					delete this.outgoing[storePacket.messageId]
+					this.messageIdProvider.deallocate(storePacket.messageId)
 					return cb && cb(err)
 				}
 				cbStorePut()
@@ -3104,11 +3231,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const serverKeepAlive = this.connected
 			? this._serverProperties?.serverKeepAlive
 			: undefined
-		// a configured keepalive of 0 disables it and the broker cannot turn it
-		// back on, a `serverKeepAlive` of 0 is the broker declining to set one
-		return serverKeepAlive && this.options.keepalive
-			? serverKeepAlive
-			: this.options.keepalive
+		// the broker value wins, a configured 0 included [MQTT-3.2.2-21]; a
+		// `serverKeepAlive` of 0 is the broker declining to set one
+		return serverKeepAlive || this.options.keepalive
 	}
 
 	/**
@@ -3296,6 +3421,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this._packetIdsDuringStoreProcessing = {}
 			}
 
+			// true from stream creation to clearStoreProcessing: new packets queue behind the replay
+			this._storeProcessing = true
+
 			this.once('close', remove)
 			outStore.on('error', (err) => {
 				clearStoreProcessing()
@@ -3320,8 +3448,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					outStore.once('readable', storeDeliver)
 					return
 				}
-
-				this._storeProcessing = true
 
 				// Skip already processed store packets
 				if (this._packetIdsDuringStoreProcessing[packet2.messageId]) {
