@@ -728,7 +728,10 @@ Close the client, accepts the following options:
   waiting for the in-flight messages to be acked. This parameter is
   optional. Without it, `end()` waits for the acks only while connected and
   stops waiting when the connection closes; unacked QoS 1 and 2 publishes
-  then fail as described in [`publish`](#publish).
+  then fail as described in [`publish`](#publish). With it, their callbacks
+  stay pending until a later `reconnect()` resends the messages and they are
+  acknowledged, except with `reconnectPeriod: 0` and `clean: true`, where
+  they fail with `Connection closed`.
 - `options`: options of disconnect.
   - `reasonCode`: Disconnect Reason Code `number`
   - `properties`: `object`
