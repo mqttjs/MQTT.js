@@ -1184,7 +1184,6 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 })
 
 describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
-	/** A connected or offline client whose store fails or holds `put`. */
 	async function start(
 		options: mqtt.IClientOptions,
 		properties?: IConnackPacket['properties'],
@@ -1323,6 +1322,107 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 						'message id freed',
 					)
 					assert.deepEqual(publishes, [])
+				} finally {
+					await stop(client, server)
+				}
+			},
+		)
+	}
+
+	it(
+		'does not send an offline publish again when the replay already sent it',
+		testOptions,
+		async () => {
+			const store = new mqtt.Store()
+			let finishPut: () => void
+			const { put } = store
+			// the packet is in the store before `put` calls back
+			store.put = (packet, cb) => {
+				store.put = put
+				finishPut = () => cb()
+				return store.put(packet, () => {})
+			}
+			const { server, client, publishes } = await start({
+				outgoingStore: store,
+			})
+			try {
+				const sent = publish(client, 'a', 'm1', { qos: 1 })
+				client.once('packetsend', () => {
+					// the replay writes `m1` next
+					client.once('packetsend', () => finishPut())
+				})
+				assert.isNotOk(await sent)
+				await publish(client, 'last', 'm2', { qos: 1 })
+				assert.deepEqual(
+					publishes.map((p) => p.topic),
+					['a', 'last'],
+				)
+			} finally {
+				await stop(client, server)
+			}
+		},
+	)
+
+	it(
+		'keeps the stored topic when the put before the first send fails',
+		testOptions,
+		async () => {
+			const store = new mqtt.Store()
+			const { server, client } = await start(
+				{ outgoingStore: store, autoAssignTopicAlias: true },
+				{ topicAliasMaximum: 1 },
+			)
+			try {
+				const put = sinon.spy(store, 'put')
+				const sent = [
+					publish(client, 't', 'm1', { qos: 1 }),
+					publish(client, 't', 'm2', { qos: 1 }),
+				]
+				const stored = put.args.map(
+					([packet]) => packet as IPublishPacket,
+				)
+				put.restore()
+				store.put = (_packet, cb) => {
+					cb(new Error('disk full'))
+					return store
+				}
+				assert.deepEqual((await Promise.all(sent)).filter(Boolean), [])
+				assert.deepEqual(
+					stored.map((p) => p.topic),
+					['t', 't'],
+				)
+			} finally {
+				await stop(client, server)
+			}
+		},
+	)
+
+	for (const [reason, connack, error] of [
+		['is too large', { maximumPacketSize: 100 }, /packet size/],
+		['cannot be stored', {}, /disk full/],
+	] as const) {
+		it(
+			`end() finishes when its last pending publish ${reason}`,
+			testOptions,
+			async () => {
+				const store = new LaterStore()
+				const { server, client } = await start(
+					{ outgoingStore: store, autoAssignTopicAlias: true },
+					{ topicAliasMaximum: 1, ...connack },
+				)
+				try {
+					await connected(client)
+					if (error.source === 'disk full') {
+						store.put = (_packet, cb) => {
+							setTimeout(() => cb(new Error('disk full')), 20)
+							return store
+						}
+					}
+					const failed = publish(client, 'a', 'x'.repeat(200), {
+						qos: 1,
+					})
+					await client.endAsync()
+					assert.match((await failed)?.message, error)
 				} finally {
 					await stop(client, server)
 				}

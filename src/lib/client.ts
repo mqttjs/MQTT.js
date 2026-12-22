@@ -2637,7 +2637,6 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		packet: Packet,
 		cb: DoneCallback,
 		cbStorePut: DoneCallback,
-		checkSizeAtWrite = false,
 	) {
 		this.log(
 			'storeAndSend :: store packet with cmd %s to outgoingStore',
@@ -2675,15 +2674,26 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			// send the stored topic without the alias
 			const moved = packet.cmd === 'publish' && this.stream !== stream
 			const toWrite = moved ? { ...packet, topic, properties } : packet
+			if (moved) {
+				this.log(
+					'storeAndSend :: new connection, sending messageId %d with its topic and no alias',
+					packet.messageId,
+				)
+			}
 			// until the CONNACK, `topicAliasSend` is the one of the old connection
-			const takesAlias = !moved || this.connected
+			const aliasesAreCurrent = !moved || this.connected
+			// `_sendPacket` left the size of these to this check
+			const checkSize =
+				moved ||
+				(packet.cmd === 'publish' && this._takesAutomaticAlias(packet))
 			const refused =
 				(moved && this._checkOutgoingPublish(toWrite)) ||
-				((checkSizeAtWrite || moved) &&
+				(checkSize &&
 					this._checkPacketSize(toWrite as IPublishPacket)) ||
-				(takesAlias && this._applyTopicAlias(toWrite))
+				(aliasesAreCurrent && this._applyTopicAlias(toWrite))
+			// a moved publish registered nothing: offline publishes may still
+			// need its reservation until the CONNACK drops it
 			if (!moved) {
-				// after the mapping is registered, so the alias always resolves
 				this.topicAliasSend?.release(packet as IPublishPacket)
 			}
 			if (refused) {
@@ -2994,6 +3004,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			// async: store replay sends its next publish from this callback
 			setImmediate(() => {
 				entry.cb(err)
+				// `end()` waits for it, as after the last ack (see `handleAck`)
+				if (
+					this.disconnecting &&
+					Object.keys(this.outgoing).length === 0
+				) {
+					this.emit('outgoingEmpty')
+				}
 				this._invokeStoreProcessingQueue()
 			})
 		})
@@ -3137,7 +3154,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		switch (packet.qos) {
 			case 2:
 			case 1:
-				this._storeAndSend(packet, cb, cbStorePut, checkSizeAtWrite)
+				this._storeAndSend(packet, cb, cbStorePut)
 				break
 			/**
 			 * no need of case here since it will be caught by default
@@ -3578,13 +3595,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	) {
 		const { messageId } = packet
 		// the replay replaces the `outgoing` entry of each packet it sends
-		const missed = () =>
-			this.connected && !!entry && this.outgoing[messageId] === entry
-		if (!missed()) {
-			return
-		}
 		const invoke = () => {
-			if (missed()) {
+			if (this.connected && entry && this.outgoing[messageId] === entry) {
 				this.log('_sendIfReplayMissed :: messageId %d', messageId)
 				this.messageIdProvider.register(messageId)
 				this._sendNeverSentPacket(packet)
