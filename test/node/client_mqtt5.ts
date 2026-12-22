@@ -2756,11 +2756,20 @@ describe('MQTT 5.0', () => {
 		{ timeout: 5000 },
 		function _test(t, done) {
 			let connects = 0
+			let code: number | string
 			const server2 = new MqttServer((serverClient) => {
 				serverClient.on('connect', () => {
 					connects++
 					if (connects === 2) {
-						client.end(true, () => server2.close(() => done()))
+						client.end(true, () =>
+							server2.close(() =>
+								done(
+									// a plain refusal, code 0x86, also reconnects
+									code !== 0x82 &&
+										new Error(`refused with code ${code}`),
+								),
+							),
+						)
 						return
 					}
 					serverClient.stream.write(
@@ -2779,7 +2788,9 @@ describe('MQTT 5.0', () => {
 				reconnectPeriod: 10,
 				reconnectOnConnackError: true,
 			})
-			client.on('error', () => {})
+			client.on('error', (err: ErrorWithReasonCode) => {
+				code = err.code
+			})
 		},
 	)
 
