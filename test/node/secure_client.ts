@@ -2,6 +2,7 @@ import path from 'path'
 import fs from 'fs'
 import dns from 'dns'
 import net from 'net'
+import { pipeline } from 'stream'
 import { assert } from 'chai'
 import { describe, it, after, afterEach } from 'node:test'
 import mqtt, { type IClientOptions } from '../../src'
@@ -118,16 +119,20 @@ describe('MqttSecureClient', () => {
 	describe('through a SOCKS proxy', () => {
 		let proxy: MockServer5
 
-		afterEach(() => proxy.destroy())
+		afterEach(() => proxy?.destroy())
 
 		// Relays the one proxied connection to the TLS server on `port`.
 		async function startProxy(): Promise<string> {
 			proxy = new MockServer5()
 			const proxyPort = await proxy.start()
-			proxy.connect.then((socket) => {
-				const upstream = net.connect(port, '127.0.0.1')
-				socket.pipe(upstream).pipe(socket)
-			})
+			proxy.connect.then(
+				(socket) => {
+					const upstream = net.connect(port, '127.0.0.1')
+					pipeline(socket, upstream, socket, () => {})
+				},
+				// a SOCKS handshake error surfaces as the client's own error
+				() => {},
+			)
 			return `socks5://localhost:${proxyPort}`
 		}
 
