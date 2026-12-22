@@ -3,13 +3,13 @@
  */
 import mqttPacket, {
 	type IAuthPacket,
-	IConnackPacket,
-	IDisconnectPacket,
-	IPublishPacket,
+	type IConnackPacket,
+	type IDisconnectPacket,
+	type IPublishPacket,
 	type ISubscribePacket,
 	type ISubscription,
 	type IUnsubscribePacket,
-	Packet,
+	type Packet,
 	type QoS,
 	type ISubackPacket,
 	type IConnectPacket,
@@ -552,7 +552,7 @@ export interface IClientUnsubscribeProperties {
 	properties?: IUnsubscribePacket['properties']
 }
 
-export { IConnackPacket, IDisconnectPacket, IPublishPacket, Packet }
+export type { IConnackPacket, IDisconnectPacket, IPublishPacket, Packet }
 export type OnConnectCallback = (packet: IConnackPacket) => void
 export type OnDisconnectCallback = (packet: IDisconnectPacket) => void
 export type ClientSubscribeCallback = (
@@ -914,7 +914,25 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.on('connect', () => {
 			const { queue } = this
 
+			// a callback that runs synchronously sets `pending` and lets the
+			// loop below send the next entry, so a long queue can't overflow the stack
+			let delivering = false
+			let pending = false
 			const deliver = () => {
+				pending = true
+				if (delivering) return
+				delivering = true
+				try {
+					while (pending) {
+						pending = false
+						deliverNext()
+					}
+				} finally {
+					delivering = false
+				}
+			}
+
+			const deliverNext = () => {
 				const entry = queue.shift()
 				this.log('deliver :: entry %o', entry)
 				let packet = null
@@ -937,6 +955,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						if (entry.cb) {
 							entry.cb(err)
 						}
+						// the connection dropped: the next `connect` flushes the rest
+						if (!this.connected) return
 						deliver()
 					})
 				} else {
@@ -1364,6 +1384,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			nextTick(() =>
 				this.emit('error', overlongError('Connect', overlong)),
 			)
+			return this
+		}
+
+		// an encoder refusal is permanent: a retry would send the same CONNECT
+		try {
+			mqttPacket.generate(connectPacket, this.options)
+		} catch (err) {
+			this.log('connect :: refused, %s', err.message)
+			this._stopReconnecting()
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() => this.emit('error', err))
 			return this
 		}
 
@@ -2463,6 +2495,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/** A refusal no retry can fix: arm no reconnect until `connect()`/`reconnect()`. */
+	private _stopReconnecting() {
+		this.reconnectSuppressed = true
+		this.reconnecting = false
+	}
+
 	/**
 	 * _clearReconnect - clear the reconnect timer
 	 */
@@ -2854,7 +2892,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log(
 				'_writePacket :: handle events on `drain` once through callback.',
 			)
-			this.stream.once('drain', cb)
+			// writing to a destroyed stream returns false and no `drain` will come: settle on `close`
+			const stream = this.stream
+			const onDrain = () => {
+				stream.removeListener('close', onClose)
+				cb()
+			}
+			const onClose = () => {
+				stream.removeListener('drain', onDrain)
+				cb(new Error('Connection closed'))
+			}
+			stream.once('drain', onDrain)
+			stream.once('close', onClose)
 		} else if (cb) {
 			this.log('_writePacket :: invoking cb')
 			cb()
