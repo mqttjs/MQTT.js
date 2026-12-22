@@ -2610,7 +2610,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		packet: Packet,
 		cb: DoneCallback,
 		cbStorePut: DoneCallback,
-		autoAlias = false,
+		checkSizeAtWrite = false,
 	) {
 		this.log(
 			'storeAndSend :: store packet with cmd %s to outgoingStore',
@@ -2633,18 +2633,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			}
 		}
 		this.outgoingStore.put(storePacket, (err2) => {
-			if (packet.cmd === 'publish') {
-				this.topicAliasSend?.release(packet)
-			}
 			if (err2) {
+				this.topicAliasSend?.release(packet as IPublishPacket)
 				return cb && cb(err2)
 			}
 			cbStorePut()
-			// an automatic alias changes the size, so both are settled here
+			// the server gets the packet now: check the size its automatic alias
+			// gives it, then register the alias
 			const refused =
-				(autoAlias &&
+				(checkSizeAtWrite &&
 					this._checkPacketSize(packet as IPublishPacket)) ||
 				this._applyTopicAlias(packet)
+			// after the mapping is registered, so the alias always resolves
+			this.topicAliasSend?.release(packet as IPublishPacket)
 			if (refused) {
 				this._failPublish(packet as IPublishPacket, refused, cb)
 				return
@@ -2654,11 +2655,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	}
 
 	/**
-	 * Registers or picks the Topic Alias of a publish. With `storeFirst` the
-	 * publish is not written yet: an app-set alias is only reserved, an automatic
-	 * one is not picked.
+	 * Registers or picks the Topic Alias of a publish. With `writeLater`, only
+	 * reserves an app-set alias.
 	 */
-	private _applyTopicAlias(packet: Packet, storeFirst = false) {
+	private _applyTopicAlias(packet: Packet, writeLater = false) {
 		if (this.options.protocolVersion === 5) {
 			if (packet.cmd === 'publish') {
 				let alias: number
@@ -2680,11 +2680,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						if (topic.length !== 0) {
 							// register topic alias
 							this.log(
-								'applyTopicAlias :: register topic: %s - alias: %d',
+								'applyTopicAlias :: %s topic: %s - alias: %d - messageId: %d',
+								writeLater ? 'reserve' : 'register',
 								topic,
 								alias,
+								packet.messageId,
 							)
-							const registered = storeFirst
+							const registered = writeLater
 								? this.topicAliasSend.reserve(packet)
 								: this.topicAliasSend.put(topic, alias)
 							if (!registered) {
@@ -2698,7 +2700,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 								)
 							}
 						}
-					} else if (topic.length !== 0 && !storeFirst) {
+					} else if (topic.length !== 0 && !writeLater) {
 						if (this.options.autoAssignTopicAlias) {
 							alias = this.topicAliasSend.getAliasByTopic(topic)
 							if (alias) {
@@ -2985,22 +2987,21 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		cbStorePut = cbStorePut || this.noop
 		cb = cb || this.noop
 
-		// Written only when `outgoingStore.put` calls back: `_storeAndSend` takes
-		// the alias then, so the server has each mapping first (MQTT 5 3.3.2.3.4)
-		const storeFirst =
+		// A publish that waits for the store or a connection takes its alias when
+		// it is written: a QoS 0 publish written before it must not use a mapping
+		// the server does not have yet (MQTT 5 3.3.2.3.4)
+		const writeLater =
 			packet.cmd === 'publish' &&
-			packet.qos > 0 &&
-			this.connected &&
-			!noStore
-		const autoAlias =
-			storeFirst && this._takesAutomaticAlias(packet as IPublishPacket)
+			(!this.connected || (packet.qos > 0 && !noStore))
+		const checkSizeAtWrite =
+			writeLater && this._takesAutomaticAlias(packet as IPublishPacket)
 		// check the limits first: a refused packet must not register an alias
 		const err =
 			this._checkOutgoingPublish(packet) ||
 			(packet.cmd === 'publish' &&
-				!autoAlias &&
+				!checkSizeAtWrite &&
 				this._checkPacketSize(packet)) ||
-			this._applyTopicAlias(packet, storeFirst)
+			this._applyTopicAlias(packet, writeLater)
 		if (err) {
 			this._failPublish(packet as IPublishPacket, err, cb)
 			return
@@ -3044,7 +3045,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		switch (packet.qos) {
 			case 2:
 			case 1:
-				this._storeAndSend(packet, cb, cbStorePut, autoAlias)
+				this._storeAndSend(packet, cb, cbStorePut, checkSizeAtWrite)
 				break
 			/**
 			 * no need of case here since it will be caught by default

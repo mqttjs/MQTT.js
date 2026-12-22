@@ -819,4 +819,113 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 			)
 		},
 	)
+
+	it(
+		'keeps the topic of publishes made while a store put and a reconnect are pending',
+		testOptions,
+		() =>
+			run(
+				{ autoUseTopicAlias: true, reconnectPeriod: 20 },
+				{ topicAliasMaximum: 2 },
+				async (client, publishes) => {
+					await publish(client, 'y', 'm0', {
+						qos: 1,
+						properties: { topicAlias: 1 },
+					})
+					const sent = [
+						publish(client, 'x', 'm1', {
+							qos: 1,
+							properties: { topicAlias: 1 },
+						}),
+					]
+					const reconnected = connected(client)
+					await new Promise<void>((resolve) => {
+						client.once('close', () => resolve())
+						client.stream.destroy()
+					})
+					sent.push(
+						// alias 1 still means `y` to the old connection
+						publish(client, 'y', 'm2', { qos: 1 }),
+						publish(client, 'z', 'm3', {
+							qos: 1,
+							properties: { topicAlias: 1 },
+						}),
+						publish(client, '', 'm4', {
+							qos: 1,
+							properties: { topicAlias: 1 },
+						}),
+					)
+					await reconnected
+					// a lost connection may fail the callback of `m1`, not its delivery
+					await Promise.all(sent)
+					await publish(client, 'last', 'm5', { qos: 1 })
+					// no aliases on the wire: each publish is replayed with its topic
+					assert.sameMembers(
+						[...new Set(delivered(publishes))],
+						[
+							'm0 -> y',
+							'm1 -> x',
+							'm2 -> y',
+							'm3 -> z',
+							'm4 -> z',
+							'm5 -> last',
+						],
+					)
+				},
+			),
+	)
+
+	it(
+		'resolves an app-set alias inside the cbStorePut of its publish',
+		testOptions,
+		() =>
+			run({}, { topicAliasMaximum: 1 }, async (client, publishes) => {
+				const properties = { topicAlias: 1 }
+				const err = await new Promise((resolve) => {
+					client.publish('x', 'm1', {
+						qos: 1,
+						properties,
+						cbStorePut: () => {
+							client.publish(
+								'',
+								'm2',
+								{ qos: 1, properties },
+								resolve,
+							)
+						},
+					})
+				})
+				assert.isNotOk(err)
+				assert.deepEqual(delivered(publishes), ['m1 -> x', 'm2 -> x'])
+			}),
+	)
+
+	it(
+		'drops an app-set alias when the store refuses its publish',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			const putFailed = new Promise<void>((resolve) => {
+				store.put = (_packet, cb) => {
+					setImmediate(() => {
+						cb(new Error('disk full'))
+						resolve()
+					})
+					return store
+				}
+			})
+			const properties = { topicAlias: 1 }
+			return run(
+				{ outgoingStore: store },
+				{ topicAliasMaximum: 1 },
+				async (client) => {
+					client.publish('x', 'm1', { qos: 1, properties })
+					const aliases = client['topicAliasSend']
+					assert.strictEqual(aliases.getTopicByAlias(1), 'x')
+					await putFailed
+					assert.isUndefined(aliases.getTopicByAlias(1))
+				},
+			)
+		},
+	)
 })
