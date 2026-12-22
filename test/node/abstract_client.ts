@@ -19,6 +19,7 @@ import { type DoneCallback, ErrorWithReasonCode } from 'src/lib/shared'
 import { fail } from 'assert'
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import type Connection from 'mqtt-connection'
+import type { AddressInfo } from 'net'
 import Store from '../../src/lib/store'
 import serverBuilderFn from './server_helpers_for_client_tests'
 import handlePubrel from '../../src/lib/handlers/pubrel'
@@ -1730,6 +1731,220 @@ export default function abstractTest(server, config, ports) {
 			client.end(true, done)
 		})
 
+		it('settles a subscribe made after the connection closed', function _test(t, done) {
+			// non-running broker
+			const client = connect({
+				host: 'localhost',
+				port: 8993,
+				reconnectPeriod: 0,
+			})
+			client.once('close', () => {
+				client.subscribe('test', (err) => {
+					assert.propertyVal(err, 'message', 'Connection closed')
+					done()
+				})
+				client.end()
+			})
+		})
+
+		it('removes its close listener once the acks arrive', function _test(t, done) {
+			const client = connect()
+
+			client.once('connect', () => {
+				const closeListeners = client.listenerCount('close')
+				client.publish('test', 'test', { qos: 1 })
+				client.end((err) => {
+					assert.ifError(err)
+					assert.equal(client.listenerCount('close'), closeListeners)
+					done()
+				})
+			})
+		})
+
+		const endWithoutAckCases = [
+			{
+				name: 'when ended before the connack',
+				onConnect: (serverClient, end) => end(),
+			},
+			{
+				name: 'once the connection closes',
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
+				onPublish: (serverClient, end) => {
+					end()
+					serverClient.destroy()
+				},
+			},
+			{
+				name: 'when ended while offline',
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
+				onPublish: (serverClient, end, client) => {
+					client.once('offline', end)
+					serverClient.destroy()
+				},
+				reconnectPeriod: 1000,
+			},
+		]
+		for (const {
+			name,
+			onConnect,
+			onPublish,
+			reconnectPeriod = 0,
+		} of endWithoutAckCases) {
+			it(`does not wait for acks ${name}`, function _test(t, done) {
+				const { check, finish, deadline } = guardDone(done)
+				const outgoingStore = new Store({ clean: false })
+				const publishCallback = sinon.spy()
+				let client: mqtt.MqttClient | null = null
+				let publishAsyncError: Error | undefined
+				let messageIds: number[]
+				const end = () => {
+					client.endAsync().then(() => {
+						check(() => {
+							assert.equal(
+								publishCallback.callCount,
+								1,
+								'QoS 1 callback count after shutdown',
+							)
+							assert.equal(
+								client.listenerCount('outgoingEmpty'),
+								0,
+								'end() left its outgoingEmpty listener behind',
+							)
+							assert.notOk(
+								client['reconnectTimer'],
+								'end() left a reconnect timer running',
+							)
+							assert.propertyVal(
+								publishCallback.firstCall.args[0],
+								'message',
+								'client disconnected before the message was acknowledged',
+							)
+							assert.propertyVal(
+								publishAsyncError,
+								'message',
+								'client disconnected before the message was acknowledged',
+							)
+							for (const messageId of messageIds) {
+								outgoingStore.get(
+									{ messageId },
+									(err, packet) => {
+										assert.isNull(err)
+										assert.equal(
+											packet.messageId,
+											messageId,
+										)
+									},
+								)
+							}
+						})
+						finish()
+					}, finish)
+				}
+
+				const server2 = serverBuilder(
+					config.protocol,
+					(serverClient) => {
+						serverClient.on('connect', () =>
+							onConnect(serverClient, end),
+						)
+						// never acks the publish
+						serverClient.once('publish', () =>
+							onPublish?.(serverClient, end, client),
+						)
+					},
+				)
+
+				server2.listen(0, () => {
+					client = connect({
+						host: 'localhost',
+						port: (server2.address() as AddressInfo).port,
+						reconnectPeriod,
+						outgoingStore,
+					})
+					client.publish('test', 'test', { qos: 1 }, publishCallback)
+					const qos1MessageId = client.getLastMessageId()
+					client
+						.publishAsync('test', 'test', { qos: 2 })
+						.catch((err) => {
+							publishAsyncError = err
+						})
+					messageIds = [qos1MessageId, client.getLastMessageId()]
+					deadline(3000, 'end() is still waiting for an ack')
+				})
+			})
+		}
+
+		it('replays an unacknowledged PUBREL without calling the publish callback again', function _test(t, done) {
+			const { check, deadline, finish } = guardDone(done)
+			const outgoingStore = new Store({ clean: false })
+			const publishCallback = sinon.spy()
+			let client: mqtt.MqttClient
+			let connections = 0
+			let messageId: number
+			let replayed = false
+
+			const server2 = serverBuilder(config.protocol, (serverClient) => {
+				const connection = ++connections
+				serverClient.once('connect', () => {
+					serverClient.connack(resumedConnack(connection))
+				})
+				serverClient.on('publish', (packet) => {
+					check(() => assert.equal(connection, 1))
+					messageId = packet.messageId
+					serverClient.pubrec({ messageId })
+				})
+				serverClient.on('pubrel', (packet) => {
+					if (connection === 1) {
+						client.end((err) => {
+							check(() => {
+								assert.ifError(err)
+								assert.isTrue(publishCallback.calledOnce)
+								assert.propertyVal(
+									publishCallback.firstCall.args[0],
+									'message',
+									'client disconnected before the message was acknowledged',
+								)
+							})
+							client.once('connect', () => {
+								check(() => {
+									assert.isTrue(replayed)
+									assert.isTrue(publishCallback.calledOnce)
+								})
+								finish()
+							})
+							client.reconnect({ outgoingStore })
+						})
+						serverClient.destroy()
+						return
+					}
+
+					check(() => assert.equal(packet.messageId, messageId))
+					replayed = true
+					serverClient.pubcomp({ messageId: packet.messageId })
+				})
+			})
+
+			deadline(
+				3000,
+				'the resumed session did not finish the QoS 2 handshake',
+			)
+			server2.listen(0, () => {
+				client = connect({
+					host: 'localhost',
+					port: (server2.address() as AddressInfo).port,
+					clean: false,
+					clientId: 'resume-after-end',
+					reconnectPeriod: 0,
+					outgoingStore,
+				})
+				client.once('connect', () => {
+					client.publish('test', 'test', { qos: 2 }, publishCallback)
+				})
+			})
+		})
+
 		it('should call cb if store.put fails', function _test(t, done) {
 			const store = new Store()
 			store.put = (packet, cb) => {
@@ -1744,6 +1959,23 @@ export default function abstractTest(server, config, ports) {
 				if (err) {
 					client.end(true, done)
 				}
+			})
+		})
+
+		it('calls back once when store.put fails and end() follows', function _test(t, done) {
+			const store = new Store()
+			store.put = (packet, cb) => {
+				process.nextTick(cb, new Error('oops there is an error'))
+				return store
+			}
+			const client = connect({ outgoingStore: store })
+			const publishCallback = sinon.spy()
+			client.publish('test', 'test', { qos: 1 }, (err) => {
+				publishCallback(err)
+				client.end(() => {
+					assert.isTrue(publishCallback.calledOnce)
+					done()
+				})
 			})
 		})
 	})

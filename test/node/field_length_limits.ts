@@ -573,7 +573,7 @@ describe('field length limits', () => {
 	)
 
 	it(
-		'refuses an offline end() with a property over 65535 bytes while a publish is in flight, and reconnects',
+		'closes an offline client on end() with a property over 65535 bytes while a publish is in flight',
 		{ timeout: 5000 },
 		async () => {
 			let connections = 0
@@ -582,12 +582,8 @@ describe('field length limits', () => {
 				serverClient.on('connect', () => {
 					serverClient.connack({ reasonCode: 0 })
 				})
-				serverClient.on('publish', (packet) => {
-					if (connections === 1) {
-						serverClient.stream.destroy()
-					} else {
-						serverClient.puback({ messageId: packet.messageId })
-					}
+				serverClient.on('publish', () => {
+					serverClient.stream.destroy()
 				})
 			}).listen(ports.PORTAND403)
 			const client = mqtt.connect({
@@ -601,15 +597,20 @@ describe('field length limits', () => {
 					client.publish('t', 'x', { qos: 1 }, cb),
 				)
 				await once(client, 'close')
-				const err = await callbackError((cb) =>
-					client.end({ properties: { reasonString: overlong } }, cb),
+				assert.notExists(
+					await callbackError((cb) =>
+						client.end(
+							{ properties: { reasonString: overlong } },
+							cb,
+						),
+					),
 				)
 				assert.strictEqual(
-					err?.message,
-					'Disconnect refused: properties.reasonString must not exceed 65535 bytes',
+					(await published)?.message,
+					'client disconnected before the message was acknowledged',
 				)
-				assert.notExists(await published)
-				assert.strictEqual(connections, 2)
+				assert.notExists(client['reconnectTimer'])
+				assert.strictEqual(connections, 1)
 			} finally {
 				await new Promise((resolve) => client.end(true, resolve))
 				await new Promise((resolve) => server.close(resolve))
@@ -618,7 +619,7 @@ describe('field length limits', () => {
 	)
 
 	it(
-		'refuses an end() before the CONNACK with a property over 65535 bytes while a subscribe is in flight',
+		'closes on end() before the CONNACK with a property over 65535 bytes while a subscribe is in flight',
 		{ timeout: 5000 },
 		async () => {
 			const { received, close } = broker(ports.PORTAND403)
@@ -631,16 +632,20 @@ describe('field length limits', () => {
 				const subscribed = callbackError((cb) =>
 					client.subscribe('t', cb),
 				)
-				const err = await callbackError((cb) =>
-					client.end({ properties: { reasonString: overlong } }, cb),
+				assert.notExists(
+					await callbackError((cb) =>
+						client.end(
+							{ properties: { reasonString: overlong } },
+							cb,
+						),
+					),
 				)
 				assert.strictEqual(
-					err?.message,
-					'Disconnect refused: properties.reasonString must not exceed 65535 bytes',
+					(await subscribed)?.message,
+					'Connection closed',
 				)
-				assert.notExists(await subscribed)
-				assert.isTrue(client.connected)
-				assert.deepEqual(received, ['connect 0', 'subscribe 1'])
+				assert.isFalse(client.connected)
+				assert.notInclude(received, 'disconnect')
 			} finally {
 				await new Promise((resolve) => client.end(true, resolve))
 				await close()
