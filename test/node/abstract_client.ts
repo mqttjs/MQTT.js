@@ -1872,6 +1872,93 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
+		it('should return an error (via callback) and send nothing for a topic with a wildcard', function _test(t, done) {
+			const { check, finish } = guardDone(done)
+			const client = connect()
+			const opts: IClientPublishOptions = { qos: 1 }
+
+			client.on('packetsend', (packet) => {
+				check(() => {
+					assert.notStrictEqual(
+						packet.cmd,
+						'publish',
+						'a PUBLISH with a wildcard in its topic was sent',
+					)
+				})
+			})
+
+			client.once('connect', () => {
+				// Without a callback it is dropped as well
+				client.publish('a/+/b', 'b', opts)
+				client.publish('a/+', 'b', opts, (err1) => {
+					client.publish('a/#', 'b', opts, (err2) => {
+						check(() => {
+							const refused =
+								'Publish refused: Topic Name must not contain wildcard characters'
+							assert.strictEqual(err1?.message, refused)
+							assert.strictEqual(err2?.message, refused)
+							assert.isEmpty(client.outgoing)
+						})
+						client.end((err) => finish(err))
+					})
+				})
+			})
+		})
+
+		it('should drop a stored publish with a wildcard topic on replay and send the rest', function _test(t, done) {
+			const { check, finish } = guardDone(done)
+			// a store written before publish() refused wildcard topics
+			const outgoingStore = new Store({ clean: false })
+			const stored = ['a/+', 'ok'].map(
+				(topic, i) =>
+					({
+						cmd: 'publish',
+						topic,
+						payload: 'x',
+						qos: 1,
+						dup: false,
+						retain: false,
+						messageId: i + 1,
+					}) as IPublishPacket,
+			)
+			const sent: string[] = []
+			let pending = stored.length
+			const start = () => {
+				const client = connect({
+					clean: false,
+					clientId: 'wildcard-replay',
+					outgoingStore,
+				})
+				client.on('packetsend', (packet) => {
+					if (packet.cmd !== 'publish') return
+					sent.push(packet.topic)
+					// 'ok' is stored last, so sending it ends the replay
+					if (packet.topic !== 'ok') return
+					outgoingStore.get(
+						{ messageId: 1 } as IPublishPacket,
+						(err) => {
+							client.end(true, (endErr) => {
+								check(() => {
+									assert.deepEqual(sent, ['ok'])
+									assert.instanceOf(
+										err,
+										Error,
+										'still stored',
+									)
+								})
+								finish(endErr)
+							})
+						},
+					)
+				})
+			}
+			for (const packet of stored) {
+				outgoingStore.put(packet, () => {
+					if (--pending === 0) start()
+				})
+			}
+		})
+
 		it('should fire a callback (qos 0)', function _test(t, done) {
 			const client = connect()
 
