@@ -1,5 +1,13 @@
 # Changelog
 
+## [5.18.1](https://github.com/mqttjs/MQTT.js/compare/v5.18.0...v5.18.1) (2026-12-22)
+
+### Bug Fixes
+
+* close the connection when end() runs before the CONNACK arrives ([#2076](https://github.com/mqttjs/MQTT.js/issues/2076)) ([9e61645](https://github.com/mqttjs/MQTT.js/commit/9e616456f3234319cbf30701d9a1657c1ff725cc)), closes [#1155](https://github.com/mqttjs/MQTT.js/issues/1155) [#2069](https://github.com/mqttjs/MQTT.js/issues/2069) [#2069](https://github.com/mqttjs/MQTT.js/issues/2069) [#2080](https://github.com/mqttjs/MQTT.js/issues/2080) [#2107](https://github.com/mqttjs/MQTT.js/issues/2107)
+* handle reserved topic names in subscription and topic alias maps (GHSA-vqph-33jr-fw49) ([#2058](https://github.com/mqttjs/MQTT.js/issues/2058)) ([5d5f172](https://github.com/mqttjs/MQTT.js/commit/5d5f1728531ff21fcd8c7c8ee64f30215b9dfac4))
+* **tls:** check the certificate of an IP broker reached through a SOCKS proxy against that IP (GHSA-2xf5-7hjp-m672) ([#2162](https://github.com/mqttjs/MQTT.js/issues/2162)) ([d19a841](https://github.com/mqttjs/MQTT.js/commit/d19a8416bc9a52fb886879ee1e8017c82dae17b4))
+
 # [5.18.0](https://github.com/mqttjs/MQTT.js/compare/v5.17.0...v5.18.0) (2026-12-15)
 
 ### Bug Fixes
