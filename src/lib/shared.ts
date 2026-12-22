@@ -119,5 +119,9 @@ export const nextTick =
 				setTimeout(callback, 0)
 			}
 
+export function formatUrlHost(host: string): string {
+	return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const MQTTJS_VERSION = require('../../package.json').version

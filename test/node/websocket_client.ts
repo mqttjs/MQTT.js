@@ -104,8 +104,6 @@ describe('Websocket Client', () => {
 		if (httpServer.listening) {
 			httpServer.close()
 		}
-
-		process.exit(0)
 	})
 
 	it('should use mqtt as the protocol by default', function _test(t, done) {
@@ -254,6 +252,87 @@ describe('Websocket Client', () => {
 
 					client.once('connect', () => {
 						client.stream.destroy()
+					})
+				})
+			},
+		)
+
+		it(
+			'should use the path of each servers entry, fall back to the options path, and drop it for tcp',
+			{
+				timeout: 15000,
+			},
+			function _test(t, done) {
+				const handler = (serverClient) => {
+					serverClient.on('connect', () => {
+						serverClient.connack({ returnCode: 0 })
+					})
+				}
+				const ownPathServer = new MqttServerNoWait(handler).listen(
+					ports.PORTAND41,
+				)
+				const tcpServer = new MqttServerNoWait(handler).listen(
+					ports.PORTAND42,
+				)
+				const fallbackServer = new MqttServerNoWait(handler).listen(
+					ports.PORTAND43,
+				)
+				const reached: string[] = []
+
+				const client = mqtt.connect(
+					`mqtt://localhost:${ports.PORTAND42}`,
+					{
+						path: '/base',
+						servers: [
+							{
+								port: ports.PORTAND41,
+								host: 'localhost',
+								protocol: 'ws',
+								path: '/own',
+							},
+							{
+								port: ports.PORTAND42,
+								host: 'localhost',
+								protocol: 'mqtt',
+								path: '/ignored',
+							},
+							{
+								port: ports.PORTAND43,
+								host: 'localhost',
+								protocol: 'ws',
+							},
+						],
+						reconnectPeriod: 100,
+						keepalive: 50,
+					},
+				)
+
+				ownPathServer.once('client', (c) => {
+					reached.push('own')
+					assert.equal(
+						(client.stream as any).url,
+						`ws://localhost:${ports.PORTAND41}/own`,
+					)
+					c.stream.destroy()
+				})
+				tcpServer.once('client', (c) => {
+					// with a path, Node would open an IPC socket and never get here
+					reached.push('tcp')
+					assert.strictEqual(client.options.path, undefined)
+					c.stream.destroy()
+				})
+				fallbackServer.once('client', (c) => {
+					assert.deepStrictEqual(reached, ['own', 'tcp'])
+					assert.equal(
+						(client.stream as any).url,
+						`ws://localhost:${ports.PORTAND43}/base`,
+					)
+					c.stream.destroy()
+					client.end(true, (err) => {
+						ownPathServer.close()
+						tcpServer.close()
+						fallbackServer.close()
+						done(err)
 					})
 				})
 			},

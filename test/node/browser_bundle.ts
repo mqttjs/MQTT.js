@@ -65,21 +65,27 @@ describe('browser bundle', () => {
 		)
 	})
 
-	it('exports the same names from the ESM bundle as build/index.js (#2074)', async () => {
-		const esm = esmOptions()
+	it('builds the ESM bundle from src with the same exports as build/index.js (#2074)', async () => {
 		const { metafile } = await build({
-			...esm,
+			...esmOptions,
 			write: false,
 			metafile: true,
 		})
 
-		const bundleExports = metafile.outputs[esm.outfile].exports
+		const bundleExports = metafile.outputs[esmOptions.outfile].exports
 		// eslint-disable-next-line @typescript-eslint/no-require-imports
 		const cjsExports = Object.keys(require('../../build'))
 		assert.sameMembers(
 			bundleExports,
 			cjsExports,
 			'ESM bundle exports differ from build/index.js: named imports like { connect } break',
+		)
+		// a wrapper around build/ exports the same names, but copies instead of bindings
+		const inputs = Object.keys(metafile.inputs)
+		assert.include(inputs, 'src/index.ts')
+		assert.notOk(
+			inputs.some((input) => input.startsWith('build/')),
+			'ESM bundle pulls in build/: it must be built from src',
 		)
 	})
 })
