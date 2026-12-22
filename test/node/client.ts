@@ -1085,7 +1085,7 @@ describe('MqttClient', () => {
 		)
 
 		it(
-			'QoS 1 publish works after end() and connect() with a clean store passed in options',
+			'inbound QoS 2 and outbound QoS 1 work after end() and connect() with clean stores passed in options',
 			{
 				timeout: 5000,
 			},
@@ -1093,13 +1093,26 @@ describe('MqttClient', () => {
 				client = await mqtt.connectAsync({
 					...config,
 					reconnectPeriod: 0,
+					incomingStore: new mqtt.Store(),
 					outgoingStore: new mqtt.Store(),
 				})
 				try {
 					await client.endAsync()
+					server.once('client', (serverClient) => {
+						serverClient.once('connect', () => {
+							serverClient.publish({
+								topic: 't',
+								payload: 'in',
+								qos: 2,
+								messageId: 42,
+							})
+						})
+					})
+					const received = once(client, 'message')
 					const connected = once(client, 'connect')
 					client.connect()
 					await connected
+					await received
 					await client.publishAsync('t', 'x', { qos: 1 })
 				} finally {
 					await client.endAsync()
