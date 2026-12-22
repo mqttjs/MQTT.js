@@ -2170,7 +2170,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @returns {MqttClient} this - for chaining
 	 * @param {Boolean} force - do not wait for all in-flight messages to be acked
 	 * @param {Object} opts - added to the disconnect packet
-	 * @param {Function} cb - called when the client has been closed
+	 * @param {Function} cb - called when the client has been closed, or with an
+	 * error when `opts` is refused and the client stays open
 	 *
 	 * @api public
 	 */
@@ -2261,11 +2262,31 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		const hasOutgoing = Object.keys(this.outgoing).length > 0
+		// with requests in flight, a client still connecting sends the
+		// DISCONNECT after its CONNACK
+		const maySendDisconnect = !force && (this.connected || hasOutgoing)
+		const refusal =
+			maySendDisconnect &&
+			this._overlongPropertyError(
+				'Disconnect',
+				(opts as Partial<IDisconnectPacket>)?.properties,
+			)
+		if (refusal) {
+			this.log('end :: refused, %s', refusal.message)
+			if (cb === this.noop) {
+				setImmediate(() => this.emit('error', refusal))
+			} else {
+				setImmediate(cb, refusal)
+			}
+			return this
+		}
+
 		this._clearReconnect()
 
 		this.disconnecting = true
 
-		if (!force && Object.keys(this.outgoing).length > 0) {
+		if (!force && hasOutgoing) {
 			// wait 10ms, just to be sure we received all of it
 			this.log(
 				'end :: (%s) :: calling finish in 10ms once outgoing is empty',
@@ -2732,7 +2753,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
-	/** Name of the first CONNECT field that `isOverlong`. */
+	/** Name of the first field that `isOverlong` in the CONNECT or the AUTH sent after it. */
 	private _overlongConnectField(packet: IConnectPacket): string | undefined {
 		const fields = {
 			clientId: packet.clientId,
@@ -2751,8 +2772,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		return (
 			overlongProperty(packet.properties, 'properties') ||
-			overlongProperty(packet.will?.properties, 'will.properties')
+			overlongProperty(packet.will?.properties, 'will.properties') ||
+			// `connect()` sends the AUTH only with an Authentication Method
+			(packet.properties?.authenticationMethod &&
+				overlongProperty(
+					this.options.authPacket?.properties,
+					'authPacket.properties',
+				))
 		)
+	}
+
+	private _overlongPropertyError(
+		packet: 'Auth' | 'Disconnect',
+		properties: Record<string, any> | undefined,
+	): Error | undefined {
+		const overlong = this._overlongField(undefined, properties)
+		return overlong ? overlongError(packet, overlong) : undefined
 	}
 
 	/** Name of the first topic or MQTT 5 property that `isOverlong`. */

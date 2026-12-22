@@ -731,7 +731,9 @@ Close the client, accepts the following options:
     - `userProperties`: The User Property is allowed to appear multiple times to represent multiple name, value pairs `object`,
     - `serverReference`: String which can be used by the Client to identify another Server to use `string`
 - `callback`: will be called when the client is closed. This parameter is
-  optional.
+  optional. If a string in `properties` is over 65535 bytes, the DISCONNECT is
+  refused: `callback` gets an error (without a `callback`, `error` is emitted)
+  and the client stays open. `end(true)` closes it regardless.
 
 <a name="end-async"></a>
 
