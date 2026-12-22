@@ -125,15 +125,13 @@ describe('MqttSecureClient', () => {
 		async function startProxy(): Promise<string> {
 			proxy = new MockServer5()
 			const proxyPort = await proxy.start()
-			proxy.connect.then(
-				(socket) => {
-					const upstream = net.connect(port, '127.0.0.1')
-					pipeline(socket, upstream, socket, () => {})
-				},
-				// a SOCKS handshake error surfaces as the client's own error
-				() => {},
-			)
-			return `socks5://localhost:${proxyPort}`
+			proxy.connect.then((socket) => {
+				const upstream = net.connect(port, '127.0.0.1')
+				pipeline(socket, upstream, socket, () => {})
+			})
+			// socks5h: the proxy gets the name, so a `::1`-first localhost can't
+			// produce an IPv6 address the mock does not parse
+			return `socks5h://localhost:${proxyPort}`
 		}
 
 		it('should validate the CA of a broker given by hostname', async () => {
