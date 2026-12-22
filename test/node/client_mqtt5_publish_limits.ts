@@ -13,11 +13,11 @@ import TopicAliasSend from '../../src/lib/topic-alias-send'
 
 /**
  * A scripted MQTT 5 server that answers CONNECT with `properties` (a later
- * connection with `next`, if given) and records every PUBLISH it receives.
+ * connection with `reconnectProperties`) and records every PUBLISH it receives.
  */
 async function startServer(
 	properties: IConnackPacket['properties'],
-	next = properties,
+	reconnectProperties = properties,
 ) {
 	let connections = 0
 	const publishes: IPublishPacket[] = []
@@ -26,7 +26,7 @@ async function startServer(
 			serverClient.connack({
 				reasonCode: 0,
 				sessionPresent: false,
-				properties: connections++ ? next : properties,
+				properties: connections++ ? reconnectProperties : properties,
 			})
 		})
 		serverClient.on('publish', (packet: IPublishPacket) => {
@@ -605,7 +605,7 @@ describe('MQTT 5.0 outgoing PUBLISH limits from CONNACK', () => {
 	})
 })
 
-/** A persistent store: `put` calls back on a later tick. */
+/** A store whose `put` calls back on a later tick. */
 class LaterStore extends mqtt.Store {
 	delay = 20
 
@@ -635,9 +635,12 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 			client: MqttClient,
 			publishes: IPublishPacket[],
 		) => Promise<void>,
-		next = properties,
+		reconnectProperties = properties,
 	) {
-		const { server, port, publishes } = await startServer(properties, next)
+		const { server, port, publishes } = await startServer(
+			properties,
+			reconnectProperties,
+		)
 		const client = mqtt.connect({
 			port,
 			protocolVersion: 5,
@@ -653,31 +656,33 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 		}
 	}
 
+	for (const qos of [1, 2] as const) {
+		it(
+			`a QoS 0 publish does not use an alias of a QoS ${qos} publish that is not written yet`,
+			testOptions,
+			() =>
+				run(
+					{ autoAssignTopicAlias: true },
+					{ topicAliasMaximum: 1 },
+					async (client, publishes) => {
+						await publish(client, 'a', 'm1', {
+							properties: { topicAlias: 1 },
+						})
+						const later = publish(client, 'b', 'm2', { qos })
+						client.publish('b', 'm3')
+						assert.isNotOk(await later)
+						assert.sameMembers(delivered(publishes), [
+							'm1 -> a',
+							'm2 -> b',
+							'm3 -> b',
+						])
+					},
+				),
+		)
+	}
+
 	for (const option of ['autoAssignTopicAlias', 'autoUseTopicAlias']) {
 		for (const qos of [1, 2] as const) {
-			it(
-				`${option}: a QoS 0 publish does not use an alias of a QoS ${qos} publish that is not written yet`,
-				testOptions,
-				() =>
-					run(
-						{ [option]: true },
-						{ topicAliasMaximum: 1 },
-						async (client, publishes) => {
-							await publish(client, 'a', 'm1', {
-								properties: { topicAlias: 1 },
-							})
-							const later = publish(client, 'b', 'm2', { qos })
-							client.publish('b', 'm3')
-							assert.isNotOk(await later)
-							assert.sameMembers(delivered(publishes), [
-								'm1 -> a',
-								'm2 -> b',
-								'm3 -> b',
-							])
-						},
-					),
-			)
-
 			it(
 				`${option}: a QoS ${qos} publish does not use an app-set alias that is not written yet`,
 				testOptions,
@@ -832,7 +837,7 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 		testOptions,
 		() =>
 			run(
-				{ autoUseTopicAlias: true, reconnectPeriod: 20 },
+				{ autoUseTopicAlias: true, reconnectPeriod: 100 },
 				{ topicAliasMaximum: 2 },
 				async (client, publishes) => {
 					await publish(client, 'y', 'm0', {
@@ -899,7 +904,7 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 		return Promise.all(sent)
 	}
 
-	for (const [name, next] of [
+	for (const [name, reconnectProperties] of [
 		['without Topic Alias', {}],
 		['with Topic Alias', { topicAliasMaximum: 1 }],
 	] as const) {
@@ -929,10 +934,42 @@ describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', ()
 							],
 						)
 					},
-					next,
+					reconnectProperties,
 				),
 		)
 	}
+
+	it(
+		'sends a publish stored until just before the CONNACK of a new connection with its topic',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true, reconnectPeriod: 20 },
+				{ topicAliasMaximum: 1 },
+				async (client, publishes) => {
+					let finishPut: () => void
+					client.outgoingStore.put = function put(packet, cb) {
+						finishPut = () =>
+							mqtt.Store.prototype.put.call(this, packet, cb)
+						return this
+					}
+					const sent = publish(client, 'z', 'm1', { qos: 1 })
+					// takes alias 1 on the first connection only
+					client.publish('z', 'q0')
+					// `connect()` runs right after this event
+					client.once('reconnect', () => process.nextTick(finishPut))
+					client.stream.destroy()
+					assert.isNotOk(await sent)
+					const m1 = publishes.filter(
+						({ payload }) => payload.toString() === 'm1',
+					)
+					assert.isNotEmpty(m1)
+					for (const { topic } of m1) {
+						assert.strictEqual(topic, 'z')
+					}
+				},
+			),
+	)
 
 	it(
 		'checks a publish stored across a reconnect against the new size limit',

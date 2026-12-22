@@ -2653,33 +2653,33 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err)
 			}
 		}
-		const aliases = this.topicAliasSend
+		const { stream } = this
 		this.outgoingStore.put(storePacket, (err2) => {
 			if (err2) {
-				aliases?.release(packet as IPublishPacket)
+				this.topicAliasSend?.release(packet as IPublishPacket)
 				return cb && cb(err2)
 			}
 			cbStorePut()
-			if (packet.cmd === 'publish' && this.topicAliasSend !== aliases) {
-				// a mapping ends with its connection (MQTT 5 3.3.2.3.4): send the
-				// stored topic, without the alias
-				const { topic, properties } = storePacket as IPublishPacket
-				packet = { ...packet, topic, properties }
-				checkSizeAtWrite = true
-			}
-			// the server gets the packet now: check the size its automatic alias
-			// gives it, then register the alias
+			// a mapping ends with its connection (MQTT 5 3.3.2.3.4): on a new one,
+			// send the stored topic without the alias
+			const moved = packet.cmd === 'publish' && this.stream !== stream
+			const { topic, properties } = storePacket as IPublishPacket
+			const toWrite = moved ? { ...packet, topic, properties } : packet
+			// until the CONNACK, `topicAliasSend` is the one of the old connection
+			const takesAlias = !moved || this.connected
 			const refused =
-				(checkSizeAtWrite &&
-					this._checkPacketSize(packet as IPublishPacket)) ||
-				this._applyTopicAlias(packet)
-			// after the mapping is registered, so the alias always resolves
-			aliases?.release(packet as IPublishPacket)
+				((checkSizeAtWrite || moved) &&
+					this._checkPacketSize(toWrite as IPublishPacket)) ||
+				(takesAlias && this._applyTopicAlias(toWrite))
+			if (!moved) {
+				// after the mapping is registered, so the alias always resolves
+				this.topicAliasSend?.release(packet as IPublishPacket)
+			}
 			if (refused) {
-				this._failPublish(packet as IPublishPacket, refused, cb)
+				this._failPublish(toWrite as IPublishPacket, refused, cb)
 				return
 			}
-			this._writePacket(packet, cb)
+			this._writePacket(toWrite, cb)
 		})
 	}
 
