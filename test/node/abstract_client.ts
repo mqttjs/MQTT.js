@@ -1613,6 +1613,22 @@ export default function abstractTest(server, config, ports) {
 			client.end(true, done)
 		})
 
+		it('settles a subscribe made after the connection closed', function _test(t, done) {
+			// non-running broker
+			const client = connect({
+				host: 'localhost',
+				port: 8993,
+				reconnectPeriod: 0,
+			})
+			client.once('close', () => {
+				client.subscribe('test', (err) => {
+					assert.propertyVal(err, 'message', 'Connection closed')
+					done()
+				})
+				client.end()
+			})
+		})
+
 		it('removes its close listener once the acks arrive', function _test(t, done) {
 			const client = connect()
 
@@ -1646,8 +1662,7 @@ export default function abstractTest(server, config, ports) {
 				onConnect: (serverClient) =>
 					serverClient.connack(resumedConnack(1)),
 				onPublish: (serverClient, end, client) => {
-					// the reconnect timer is set only after 'offline' is emitted
-					client.once('offline', () => setImmediate(end))
+					client.once('offline', end)
 					serverClient.destroy()
 				},
 				reconnectPeriod: 1000,
@@ -1678,6 +1693,10 @@ export default function abstractTest(server, config, ports) {
 								client.listenerCount('outgoingEmpty'),
 								0,
 								'end() left its outgoingEmpty listener behind',
+							)
+							assert.notOk(
+								client['reconnectTimer'],
+								'end() left a reconnect timer running',
 							)
 							assert.propertyVal(
 								publishCallback.firstCall.args[0],
@@ -1822,6 +1841,23 @@ export default function abstractTest(server, config, ports) {
 				if (err) {
 					client.end(true, done)
 				}
+			})
+		})
+
+		it('calls back once when store.put fails and end() follows', function _test(t, done) {
+			const store = new Store()
+			store.put = (packet, cb) => {
+				process.nextTick(cb, new Error('oops there is an error'))
+				return store
+			}
+			const client = connect({ outgoingStore: store })
+			const publishCallback = sinon.spy()
+			client.publish('test', 'test', { qos: 1 }, (err) => {
+				publishCallback(err)
+				client.end(() => {
+					assert.isTrue(publishCallback.calledOnce)
+					done()
+				})
 			})
 		})
 	})

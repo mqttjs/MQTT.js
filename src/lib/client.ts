@@ -2157,17 +2157,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const closeStores = () => {
+			// a subscribe or unsubscribe made after the stream closed saw no
+			// 'close' event to flush it
+			this._flushVolatile()
+
+			// A forced end keeps the publish callers for a later `reconnect()`.
 			if (!force) {
-				// A graceful shutdown may have stopped waiting when the
-				// connection closed. Settle the publish callers; the packets
-				// stay in the outgoing store, which keeps them if it is not clean.
+				// Settle the publish callers; the packets stay in the outgoing
+				// store, which keeps them if it is not clean.
 				const publishCallbacks: PacketCallback[] = []
 				for (const messageId in this.outgoing) {
-					const entry = this.outgoing[messageId]
-					if (!entry.volatile) {
-						delete this.outgoing[messageId]
-						publishCallbacks.push(entry.cb)
-					}
+					publishCallbacks.push(this.outgoing[messageId].cb)
+					delete this.outgoing[messageId]
 				}
 				this.log(
 					'end :: closeStores: settling %d unacked messages',
@@ -2476,6 +2477,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			if (!this.reconnecting) {
 				this.log('_setupReconnect :: emit `offline` state')
 				this.emit('offline')
+				// an 'offline' listener may have called end()
+				if (this.disconnecting) {
+					this.log('_setupReconnect :: ended while going offline')
+					return
+				}
 				this.log('_setupReconnect :: set `reconnecting` to `true`')
 				this.reconnecting = true
 			}
@@ -3010,6 +3016,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				: null
 			this.outgoingStore.put(storePacket, (err) => {
 				if (err) {
+					// not stored: end() must not settle this publish again
+					delete this.outgoing[storePacket.messageId]
+					this.messageIdProvider.deallocate(storePacket.messageId)
 					return cb && cb(err)
 				}
 				cbStorePut()
