@@ -2,13 +2,15 @@ import path from 'path'
 import fs from 'fs'
 import dns from 'dns'
 import net from 'net'
+import { pipeline } from 'stream'
 import { assert } from 'chai'
-import { describe, it, after } from 'node:test'
+import { describe, it, after, afterEach } from 'node:test'
 import mqtt, { type IClientOptions } from '../../src'
 import abstractClientTests from './abstract_client'
 import { MqttSecureServer, type MqttServerListener } from './server'
 import 'should'
 import getPorts from './helpers/port_list'
+import MockServer5 from './helpers/socks5_server'
 
 const ports = getPorts(5)
 
@@ -113,6 +115,63 @@ describe('MqttSecureClient', () => {
 	})
 
 	abstractClientTests(server, config, ports)
+
+	describe('through a SOCKS proxy', () => {
+		let proxy: MockServer5
+
+		afterEach(() => proxy?.destroy())
+
+		// Relays the one proxied connection to the TLS server on `port`.
+		async function startProxy(): Promise<string> {
+			proxy = new MockServer5()
+			const proxyPort = await proxy.start()
+			proxy.connect.then((socket) => {
+				const upstream = net.connect(port, '127.0.0.1')
+				pipeline(socket, upstream, socket, () => {})
+			})
+			// socks5h: the proxy gets the name, so a `::1`-first localhost can't
+			// produce an IPv6 address the mock does not parse
+			return `socks5h://localhost:${proxyPort}`
+		}
+
+		it('should validate the CA of a broker given by hostname', async () => {
+			const client = mqtt.connect(`mqtts://localhost:${port}`, {
+				ca: [fs.readFileSync(CERT)],
+				rejectUnauthorized: true,
+				reconnectPeriod: 0,
+				socksProxy: await startProxy(),
+			})
+
+			await new Promise<void>((resolve, reject) => {
+				client.once('error', reject)
+				client.once('connect', () => resolve())
+			}).finally(() => client.end(true))
+		})
+
+		it('should check the certificate of a broker given by IP against that IP', async () => {
+			// CERT is valid for localhost only, so 127.0.0.1 must be rejected.
+			const client = mqtt.connect(`mqtts://127.0.0.1:${port}`, {
+				ca: [fs.readFileSync(CERT)],
+				rejectUnauthorized: true,
+				reconnectPeriod: 0,
+				socksProxy: await startProxy(),
+			})
+
+			const err = await new Promise<Error>((resolve, reject) => {
+				client.once('error', resolve)
+				client.once('connect', () =>
+					reject(
+						new Error('accepted a localhost cert for 127.0.0.1'),
+					),
+				)
+			}).finally(() => client.end(true))
+
+			assert.strictEqual(
+				(err as NodeJS.ErrnoException).code,
+				'ERR_TLS_CERT_ALTNAME_INVALID',
+			)
+		})
+	})
 
 	describe('with secure parameters', () => {
 		it('should validate successfully the CA', function _test(t, done) {
