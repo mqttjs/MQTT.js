@@ -1,5 +1,12 @@
 # Changelog
 
+### ⚠ Behaviour change
+
+* the default export of the ESM bundle (`dist/mqtt.esm.js`) is now an ES module namespace ([#2084](https://github.com/mqttjs/MQTT.js/issues/2084)):
+  * after `import mqtt from 'mqtt'`, `mqtt.default` and `mqtt.__esModule` are gone (`mqtt.default.default` after `import * as mqtt`). They were tsc's `exports` object and are not in the typings.
+  * its members are read-only: `mqtt.connect = fake` or `sinon.stub(mqtt, 'connect')` now throws a `TypeError`.
+  * `mqtt.connect(...)` and `import { connect } from 'mqtt'` are unchanged.
+
 ## [5.18.1](https://github.com/mqttjs/MQTT.js/compare/v5.18.0...v5.18.1) (2026-12-22)
 
 ### Bug Fixes
