@@ -8,6 +8,7 @@ import mqttPacket from 'mqtt-packet'
 import { Duplex } from 'readable-stream'
 import Connection from 'mqtt-connection'
 import util from 'util'
+import { once } from 'events'
 import _debug from 'debug'
 import { type IClientOptions } from 'src/lib/client'
 import { describe, it, after } from 'node:test'
@@ -1042,10 +1043,9 @@ describe('MqttClient', () => {
 						}),
 					])
 
-					await new Promise<void>((resolve) => {
-						client.once('connect', () => resolve())
-						client.connect()
-					})
+					const connected = once(client, 'connect')
+					client.connect()
+					await connected
 					const [publishErr, subscribeErr] = await queued
 					assert.notOk(publishErr, 'QoS 0 publish after end()')
 					assert.notOk(subscribeErr, 'subscribe after end()')
@@ -1097,11 +1097,9 @@ describe('MqttClient', () => {
 				})
 				try {
 					await client.endAsync()
-					await new Promise<void>((resolve, reject) => {
-						client.once('connect', () => resolve())
-						client.once('error', reject)
-						client.connect()
-					})
+					const connected = once(client, 'connect')
+					client.connect()
+					await connected
 					await client.publishAsync('t', 'x', { qos: 1 })
 				} finally {
 					await client.endAsync()
@@ -1123,10 +1121,9 @@ describe('MqttClient', () => {
 				})
 				try {
 					await client.endAsync()
-					await new Promise<void>((resolve) => {
-						client.once('connect', () => resolve())
-						client.reconnect({ outgoingStore })
-					})
+					const connected = once(client, 'connect')
+					client.reconnect({ outgoingStore })
+					await connected
 					await client.publishAsync('t', 'x', { qos: 1 })
 				} finally {
 					await client.endAsync()
@@ -1146,20 +1143,17 @@ describe('MqttClient', () => {
 					reconnectPeriod: 1000,
 				})
 				try {
-					await new Promise<void>((resolve) => {
-						client.once('connect', () => resolve())
-						client.connect()
-					})
-					await new Promise<void>((resolve) => {
-						client.once('offline', () => resolve())
-						client.stream.destroy()
-					})
+					const connected = once(client, 'connect')
+					client.connect()
+					await connected
+					const wentOffline = once(client, 'offline')
+					client.stream.destroy()
+					await wentOffline
 					assert.isTrue(client.reconnecting)
 					await client.endAsync()
-					await new Promise<void>((resolve) => {
-						client.once('connect', () => resolve())
-						client.connect()
-					})
+					const reconnected = once(client, 'connect')
+					client.connect()
+					await reconnected
 					await client.publishAsync('t', 'x', { qos: 1 })
 				} finally {
 					await client.endAsync()

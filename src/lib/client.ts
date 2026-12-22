@@ -2325,7 +2325,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * =====================
 	 * */
 
-	/** Takes the stores from options, or new ones, after end() closed them */
+	/** Undoes end(): takes the stores from options or new ones, and clears the end() flags */
 	private _openStores() {
 		const { incomingStore, outgoingStore } = this.options
 		// end() emptied a clean Store passed in options: reuse it
