@@ -1,8 +1,5 @@
-import {
-	type ConnectionOptions,
-	type TLSSocket,
-	connect as tlsConnect,
-} from 'tls'
+// default import: browser bundles stub tls, and a named import from the stub fails the build
+import tls, { type ConnectionOptions, type TLSSocket } from 'tls'
 import net from 'net'
 import _debug from 'debug'
 import { type StreamBuilder } from '../shared'
@@ -19,13 +16,15 @@ function connect(opts: IClientOptions): TLSSocket {
 			timeout: opts.socksTimeout,
 		})
 
-		return tlsConnect({
+		// Keep host: with no servername (IP broker) Node checks the cert against 'localhost'
+		return tls.connect({
 			...rest,
+			host,
 			socket,
 		} as ConnectionOptions)
 	}
 
-	return tlsConnect(opts as ConnectionOptions)
+	return tls.connect(opts as ConnectionOptions)
 }
 
 const buildStream: StreamBuilder = (client, opts) => {
@@ -34,12 +33,16 @@ const buildStream: StreamBuilder = (client, opts) => {
 
 	opts.rejectUnauthorized = opts.rejectUnauthorized !== false
 
-	delete opts.path
+	// mqtts+unix: tls.connect uses path over host and port, as tcp.ts does
+	if (!opts.unixSocket) {
+		delete opts.path
+	}
 
 	debug(
-		'port %d host %s rejectUnauthorized %b',
+		'port %d host %s path %s rejectUnauthorized %b',
 		opts.port,
 		opts.host,
+		opts.path,
 		opts.rejectUnauthorized,
 	)
 
