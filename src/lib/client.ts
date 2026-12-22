@@ -3,13 +3,13 @@
  */
 import mqttPacket, {
 	type IAuthPacket,
-	IConnackPacket,
-	IDisconnectPacket,
-	IPublishPacket,
+	type IConnackPacket,
+	type IDisconnectPacket,
+	type IPublishPacket,
 	type ISubscribePacket,
 	type ISubscription,
 	type IUnsubscribePacket,
-	Packet,
+	type Packet,
 	type QoS,
 	type ISubackPacket,
 	type IConnectPacket,
@@ -552,7 +552,7 @@ export interface IClientUnsubscribeProperties {
 	properties?: IUnsubscribePacket['properties']
 }
 
-export { IConnackPacket, IDisconnectPacket, IPublishPacket, Packet }
+export type { IConnackPacket, IDisconnectPacket, IPublishPacket, Packet }
 export type OnConnectCallback = (packet: IConnackPacket) => void
 export type OnDisconnectCallback = (packet: IDisconnectPacket) => void
 export type ClientSubscribeCallback = (
@@ -914,7 +914,25 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.on('connect', () => {
 			const { queue } = this
 
+			// a callback that runs synchronously sets `pending` and lets the
+			// loop below send the next entry, so a long queue can't overflow the stack
+			let delivering = false
+			let pending = false
 			const deliver = () => {
+				pending = true
+				if (delivering) return
+				delivering = true
+				try {
+					while (pending) {
+						pending = false
+						deliverNext()
+					}
+				} finally {
+					delivering = false
+				}
+			}
+
+			const deliverNext = () => {
 				const entry = queue.shift()
 				this.log('deliver :: entry %o', entry)
 				let packet = null
@@ -937,6 +955,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						if (entry.cb) {
 							entry.cb(err)
 						}
+						// the connection dropped: the next `connect` flushes the rest
+						if (!this.connected) return
 						deliver()
 					})
 				} else {
@@ -1367,6 +1387,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// an encoder refusal is permanent: a retry would send the same CONNECT
+		try {
+			mqttPacket.generate(connectPacket, this.options)
+		} catch (err) {
+			this.log('connect :: refused, %s', err.message)
+			this._stopReconnecting()
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() => this.emit('error', err))
+			return this
+		}
+
 		// avoid message queue
 		this._writePacket(connectPacket)
 
@@ -1633,7 +1665,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @param {Object} [opts] - optional subscription options, includes:
 	 *    {Number} qos - subscribe qos level
 	 * @param {Function} [callback] - function(err, granted){} where:
-	 *    {Error} err - subscription error (none at the moment!)
+	 *    {Error} err - subscription error, if any
 	 *    {Array} granted - array of {topic: 't', qos: 0}
 	 * @returns {MqttClient} this - for chaining
 	 * @api public
@@ -1804,6 +1836,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			setImmediate(
 				callback,
 				new Error(`Invalid qos for topic ${invalidQos.topic}`),
+			)
+			return this
+		}
+
+		// [MQTT-3.8.3-4] No Local on a Shared Subscription is a Protocol Error.
+		// parseSub sets nl only on MQTT 5, so this needs no version check.
+		const sharedNoLocal = subs.find(
+			(sub) => sub.nl && sub.topic.startsWith('$share/'),
+		)
+		if (sharedNoLocal) {
+			setImmediate(
+				callback,
+				new Error(
+					'No Local is not allowed on shared subscription ' +
+						sharedNoLocal.topic,
+				),
 			)
 			return this
 		}
@@ -2447,6 +2495,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/** A refusal no retry can fix: arm no reconnect until `connect()`/`reconnect()`. */
+	private _stopReconnecting() {
+		this.reconnectSuppressed = true
+		this.reconnecting = false
+	}
+
 	/**
 	 * _clearReconnect - clear the reconnect timer
 	 */
@@ -2838,7 +2892,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log(
 				'_writePacket :: handle events on `drain` once through callback.',
 			)
-			this.stream.once('drain', cb)
+			// writing to a destroyed stream returns false and no `drain` will come: settle on `close`
+			const stream = this.stream
+			const onDrain = () => {
+				stream.removeListener('close', onClose)
+				cb()
+			}
+			const onClose = () => {
+				stream.removeListener('drain', onDrain)
+				cb(new Error('Connection closed'))
+			}
+			stream.once('drain', onDrain)
+			stream.once('close', onClose)
 		} else if (cb) {
 			this.log('_writePacket :: invoking cb')
 			cb()
