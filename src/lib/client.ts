@@ -916,6 +916,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// Send queued packets
 		this.on('connect', () => {
 			const { queue } = this
+			const queuedTopics = new Set<string>()
 
 			// a callback that runs synchronously sets `pending` and lets the
 			// loop below send the next entry, so a long queue can't overflow the stack
@@ -941,7 +942,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				let packet = null
 
 				if (!entry) {
-					this._resubscribe()
+					this._resubscribe(queuedTopics)
 					return
 				}
 
@@ -954,6 +955,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					}
 				}
 				if (send) {
+					if (packet.cmd === 'subscribe') {
+						for (const sub of packet.subscriptions)
+							queuedTopics.add(sub.topic)
+					}
 					this._sendPacket(packet, (err) => {
 						if (entry.cb) {
 							entry.cb(err)
@@ -967,6 +972,16 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						'messageId: %d has already used. The message is skipped and removed.',
 						packet.messageId,
 					)
+					// a dropped request gets no ack, so settle its kept callback here
+					const pending = this.outgoing[packet.messageId]
+					if (pending?.volatile && pending.cmd === packet.cmd) {
+						delete this.outgoing[packet.messageId]
+						pending.cb(
+							new Error(
+								`Message id ${packet.messageId} is already in use`,
+							),
+						)
+					}
 					deliver()
 				}
 			}
@@ -1327,6 +1342,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			this.log('(%s)stream :: on close', this.options.clientId)
 			this._closedStreams.add(stream)
 			this._flushVolatile()
+			// end() waits for this, and no ack can arrive on a closed stream
+			if (this.disconnecting && Object.keys(this.outgoing).length === 0) {
+				this.emit('outgoingEmpty')
+			}
 			this.log('stream: emit close to MqttClient')
 			this.emit('close')
 		})
@@ -2289,15 +2308,24 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
-		// only a graceful end() on a live connection sends a DISCONNECT
+		// An opening connection can drain subscriptions unless a stored
+		// publish is ahead of them: store replay stops when disconnecting.
+		const pending = Object.values(this.outgoing)
+		const openingWithRequests =
+			!force &&
+			!this.connected &&
+			this.stream &&
+			!this._closedStreams.has(this.stream) &&
+			pending.length > 0 &&
+			pending.every((request) => request.volatile)
 		const refusal =
 			!force &&
-			this.connected &&
+			(this.connected || openingWithRequests) &&
 			this._overlongPropertyError(
 				'Disconnect',
 				(opts as Partial<IDisconnectPacket>)?.properties,
 			)
-		if (refusal) {
+		if (this.connected && refusal) {
 			this.log('end :: refused, %s', refusal.message)
 			if (cb === this.noop) {
 				setImmediate(() => this.emit('error', refusal))
@@ -2311,13 +2339,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		this.disconnecting = true
 
-		// acks only arrive on a live connection: without one, waiting for them
-		// would never end
-		if (!force && this.connected && Object.keys(this.outgoing).length > 0) {
+		// Before CONNACK an invalid DISCONNECT cannot be sent. Close now.
+		const canDrain = this.connected || (openingWithRequests && !refusal)
+		if (!force && canDrain && pending.length > 0) {
 			this.log(
 				'end :: (%s) :: waiting for %d acks or the connection to close',
 				this.options.clientId,
-				Object.keys(this.outgoing).length,
+				pending.length,
 			)
 			// whichever fires first cancels the other
 			const onOutgoingEmpty = () => {
@@ -2441,18 +2469,45 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _flushVolatile() {
 		if (this.outgoing) {
+			// queued (unsent) requests, keyed like `outgoing`
+			const queuedIds = new Set<string>()
+			for (const { packet } of this.queue) {
+				if (
+					packet.cmd === 'subscribe' ||
+					packet.cmd === 'unsubscribe'
+				) {
+					queuedIds.add(String(packet.messageId))
+				}
+			}
+			// Unsent requests keep their callbacks only while a reconnect will deliver them.
+			const keepQueued = this._willReconnect()
 			this.log(
-				'_flushVolatile :: deleting volatile messages from the queue and setting their callbacks as error function',
+				'_flushVolatile :: failing volatile callbacks, keeping %d queued for the reconnect',
+				keepQueued ? queuedIds.size : 0,
 			)
+			const failedIds = new Set<number>()
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
 					this.outgoing[messageId].volatile &&
+					!(keepQueued && queuedIds.has(messageId)) &&
 					typeof this.outgoing[messageId].cb === 'function'
 				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
 					delete this.outgoing[messageId]
+					failedIds.add(Number(messageId))
 				}
 			})
+			// a request whose callback failed must not be sent by a later connection
+			for (let i = this.queue.length - 1; i >= 0; i--) {
+				const { packet } = this.queue[i]
+				if (
+					(packet.cmd === 'subscribe' ||
+						packet.cmd === 'unsubscribe') &&
+					failedIds.has(packet.messageId)
+				) {
+					this.queue.splice(i, 1)
+				}
+			}
 		}
 	}
 
@@ -2541,16 +2596,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/** True when a closed connection will be retried automatically. */
+	private _willReconnect() {
+		return (
+			!this.disconnecting &&
+			!this.reconnectSuppressed &&
+			this.options.reconnectPeriod > 0
+		)
+	}
+
 	/**
 	 * _setupReconnect - setup reconnect timer
 	 */
 	private _setupReconnect() {
-		if (
-			!this.disconnecting &&
-			!this.reconnectSuppressed &&
-			!this.reconnectTimer &&
-			this.options.reconnectPeriod > 0
-		) {
+		if (this._willReconnect() && !this.reconnectTimer) {
 			if (!this.reconnecting) {
 				this.log('_setupReconnect :: emit `offline` state')
 				this.emit('offline')
@@ -3243,9 +3302,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * _resubscribe
 	 * @api private
 	 */
-	private _resubscribe() {
+	private _resubscribe(queuedTopics: Set<string>) {
 		this.log('_resubscribe')
-		const _resubscribeTopicsKeys = Object.keys(this._resubscribeTopics)
+		// a topic the offline queue already subscribed needs no second SUBSCRIBE
+		const topicsToResubscribe: ISubscriptionMap = Object.create(null)
+		for (const topic of Object.keys(this._resubscribeTopics)) {
+			if (queuedTopics.has(topic)) {
+				this.log('_resubscribe: %s already sent from the queue', topic)
+			} else {
+				topicsToResubscribe[topic] = this._resubscribeTopics[topic]
+			}
+		}
+		const topicKeys = Object.keys(topicsToResubscribe)
 		if (
 			!this._firstConnection &&
 			// Only resubscribe in case of clean connection or if the server does not have a stored session.
@@ -3254,30 +3322,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			(this.options.clean ||
 				(this.options.protocolVersion >= 4 &&
 					!this.connackPacket.sessionPresent)) &&
-			_resubscribeTopicsKeys.length > 0
+			topicKeys.length > 0
 		) {
 			if (this.options.resubscribe) {
 				if (this.options.protocolVersion === 5) {
 					this.log('_resubscribe: protocolVersion 5')
-					for (
-						let topicI = 0;
-						topicI < _resubscribeTopicsKeys.length;
-						topicI++
-					) {
+					for (let topicI = 0; topicI < topicKeys.length; topicI++) {
 						const resubscribeTopic: ISubscriptionMap =
 							Object.create(null)
-						resubscribeTopic[_resubscribeTopicsKeys[topicI]] =
-							this._resubscribeTopics[
-								_resubscribeTopicsKeys[topicI]
-							]
+						resubscribeTopic[topicKeys[topicI]] =
+							topicsToResubscribe[topicKeys[topicI]]
 						this._subscribe(resubscribeTopic, true, {
 							properties:
-								resubscribeTopic[_resubscribeTopicsKeys[topicI]]
-									.properties,
+								resubscribeTopic[topicKeys[topicI]].properties,
 						})
 					}
 				} else {
-					this._subscribe(this._resubscribeTopics, true)
+					this._subscribe(topicsToResubscribe, true)
 				}
 			} else {
 				this._resubscribeTopics = Object.create(null)

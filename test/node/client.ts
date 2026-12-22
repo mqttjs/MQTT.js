@@ -469,59 +469,44 @@ describe('MqttClient', () => {
 			{
 				timeout: 3500,
 			},
-			function _test(t, done) {
+			async () => {
 				const KILL_COUNT = 4
-				const subIds = {}
-				let killedConnections = 0
+				let attempts = 0
+				const topics: string[] = []
+				const server2 = new MqttServer((serverClient) => {
+					// Fail before CONNACK so the one request stays queued.
+					if (++attempts <= KILL_COUNT) {
+						serverClient.destroy()
+						return
+					}
+					serverClient.on('subscribe', (packet) => {
+						topics.push(
+							...packet.subscriptions.map((sub) => sub.topic),
+						)
+						serverClient.suback({
+							messageId: packet.messageId,
+							granted: packet.subscriptions.map((sub) => sub.qos),
+						})
+					})
+					serverClient.connack({ returnCode: 0 })
+				}).listen(ports.PORTAND46)
+
 				client = mqtt.connect({
 					port: ports.PORTAND46,
 					host: 'localhost',
 					connectTimeout: 350,
 					reconnectPeriod: 300,
 				})
-
-				const server2 = new MqttServer((serverClient) => {
-					debug('client received on server2.')
-					debug('subscribing to topic `topic`')
-					client.subscribe('topic', () => {
-						debug(
-							'once subscribed to topic, end client, destroy serverClient, and close server.',
-						)
-						serverClient.destroy()
-						server2.close(() => {
-							client.end(true, (err) => done(err))
-						})
-					})
-
-					serverClient.on('subscribe', (packet) => {
-						if (killedConnections < KILL_COUNT) {
-							// Kill the first few sub attempts to simulate a flaky connection
-							killedConnections++
-							serverClient.destroy()
-						} else {
-							// Keep track of acks
-							if (!subIds[packet.messageId]) {
-								subIds[packet.messageId] = 0
-							}
-							subIds[packet.messageId]++
-							if (subIds[packet.messageId] > 1) {
-								done(
-									new Error(
-										`Multiple duplicate acked subscriptions received for messageId ${packet.messageId}`,
-									),
-								)
-								client.end(true)
-								serverClient.end()
-								server2.close()
-							}
-
-							serverClient.suback({
-								messageId: packet.messageId,
-								granted: packet.subscriptions.map((e) => e.qos),
-							})
-						}
-					})
-				}).listen(ports.PORTAND46)
+				try {
+					await client.subscribeAsync('topic')
+					// Include any automatic resubscribe before checking the wire.
+					await client.subscribeAsync('barrier')
+					assert.strictEqual(attempts, KILL_COUNT + 1)
+					assert.deepEqual(topics, ['topic', 'barrier'])
+				} finally {
+					await client.endAsync(true)
+					server2.close()
+				}
 			},
 		)
 
