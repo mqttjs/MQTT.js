@@ -2,6 +2,7 @@
  * Module dependencies
  */
 import { LRUCache } from 'lru-cache'
+import type { IPublishPacket } from 'mqtt-packet'
 import { NumberAllocator } from './number-allocator'
 
 /**
@@ -13,6 +14,9 @@ export default class TopicAliasSend {
 	private aliasToTopic: LRUCache<number, string>
 
 	private topicToAlias: Record<string, number>
+
+	/** App-set mappings whose PUBLISH is not written yet, by alias */
+	private reserved = new Map<number, IPublishPacket>()
 
 	private max: number
 
@@ -53,12 +57,35 @@ export default class TopicAliasSend {
 	}
 
 	/**
+	 * Hold the mapping of a publish that is not written yet. `getTopicByAlias`
+	 * sees it, `getAliasByTopic` does not: the server cannot resolve it yet.
+	 * @returns {Boolean} - false if the alias is out of range
+	 */
+	reserve(packet: IPublishPacket): boolean {
+		const alias = packet.properties.topicAlias
+		if (alias === 0 || alias > this.max) {
+			return false
+		}
+		this.reserved.set(alias, packet)
+		return true
+	}
+
+	/** Drop the reservation of `packet`, unless a later publish took the alias. */
+	release(packet: IPublishPacket) {
+		const alias = packet.properties?.topicAlias
+		if (alias && this.reserved.get(alias) === packet) {
+			this.reserved.delete(alias)
+		}
+	}
+
+	/**
 	 * Get topic by alias
 	 * @param {Number} [alias] - topic alias
 	 * @returns {String} - if mapped topic exists return topic, otherwise return undefined
 	 */
 	getTopicByAlias(alias: number): string {
-		return this.aliasToTopic.get(alias)
+		const packet = this.reserved.get(alias)
+		return packet ? packet.topic.toString() : this.aliasToTopic.get(alias)
 	}
 
 	/**
@@ -79,6 +106,7 @@ export default class TopicAliasSend {
 	 */
 	clear() {
 		this.aliasToTopic.clear()
+		this.reserved.clear()
 		this.topicToAlias = Object.create(null)
 		this.numberAllocator.clear()
 		this.length = 0

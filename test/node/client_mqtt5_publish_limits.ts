@@ -29,7 +29,12 @@ async function startServer(properties: IConnackPacket['properties']) {
 			publishes.push(packet)
 			if (packet.qos === 1) {
 				serverClient.puback({ messageId: packet.messageId })
+			} else if (packet.qos === 2) {
+				serverClient.pubrec({ messageId: packet.messageId })
 			}
+		})
+		serverClient.on('pubrel', ({ messageId }) => {
+			serverClient.pubcomp({ messageId })
 		})
 		serverClient.on('error', () => {})
 	})
@@ -504,9 +509,7 @@ describe('MQTT 5.0 outgoing PUBLISH limits from CONNACK', () => {
 			}
 			return (packet: IPublishPacket, maximumPacketSize: number) => {
 				client['_serverProperties'] = { maximumPacketSize }
-				return client['_checkOutgoingPublish'](packet) as
-					| Error
-					| undefined
+				return client['_checkPacketSize'](packet) as Error | undefined
 			}
 		}
 
@@ -596,4 +599,224 @@ describe('MQTT 5.0 outgoing PUBLISH limits from CONNACK', () => {
 			assert.strictEqual(spy.callCount, 0)
 		})
 	})
+})
+
+/** A persistent store: `put` calls back on a later tick. */
+class LaterStore extends mqtt.Store {
+	put(packet: mqtt.Packet, cb: mqtt.DoneCallback) {
+		setTimeout(() => super.put(packet, cb), 20)
+		return this
+	}
+}
+
+/** `payload -> topic` of each publish, with aliases resolved as a broker does. */
+function delivered(publishes: IPublishPacket[]) {
+	const aliases = new Map<number, string>()
+	return publishes.map(({ topic, payload, properties }) => {
+		const alias = properties?.topicAlias
+		if (topic && alias) {
+			aliases.set(alias, topic)
+		}
+		return `${payload} -> ${topic || aliases.get(alias) || 'unknown alias'}`
+	})
+}
+
+describe('MQTT 5.0 Topic Alias with an outgoing store that calls back later', () => {
+	async function run(
+		options: mqtt.IClientOptions,
+		properties: IConnackPacket['properties'],
+		test: (
+			client: MqttClient,
+			publishes: IPublishPacket[],
+		) => Promise<void>,
+	) {
+		const { server, port, publishes } = await startServer(properties)
+		const client = mqtt.connect({
+			port,
+			protocolVersion: 5,
+			reconnectPeriod: 0,
+			outgoingStore: new LaterStore(),
+			...options,
+		})
+		try {
+			await connected(client)
+			await test(client, publishes)
+		} finally {
+			await stop(client, server)
+		}
+	}
+
+	for (const option of ['autoAssignTopicAlias', 'autoUseTopicAlias']) {
+		for (const qos of [1, 2] as const) {
+			it(
+				`${option}: a QoS 0 publish does not use an alias of a QoS ${qos} publish that is not written yet`,
+				testOptions,
+				() =>
+					run(
+						{ [option]: true },
+						{ topicAliasMaximum: 1 },
+						async (client, publishes) => {
+							await publish(client, 'a', 'm1', {
+								properties: { topicAlias: 1 },
+							})
+							const later = publish(client, 'b', 'm2', { qos })
+							client.publish('b', 'm3')
+							assert.isNotOk(await later)
+							assert.sameMembers(delivered(publishes), [
+								'm1 -> a',
+								'm2 -> b',
+								'm3 -> b',
+							])
+						},
+					),
+			)
+
+			it(
+				`${option}: a QoS ${qos} publish does not use an app-set alias that is not written yet`,
+				testOptions,
+				() =>
+					run(
+						{ [option]: true },
+						{ topicAliasMaximum: 2 },
+						async (client, publishes) => {
+							// alias 1 means `y` until m2 is written
+							await publish(client, 'y', 'm0', {
+								properties: { topicAlias: 1 },
+							})
+							const sent = [
+								publish(client, 'x', 'm1', { qos }),
+								publish(client, 'x', 'm2', {
+									qos,
+									properties: { topicAlias: 1 },
+								}),
+								// the app may use its alias right after setting it
+								publish(client, '', 'm3', {
+									qos,
+									properties: { topicAlias: 1 },
+								}),
+							]
+							client.publish('x', 'm4')
+							assert.deepEqual(
+								(await Promise.all(sent)).filter(Boolean),
+								[],
+							)
+							assert.isNotOk(
+								await publish(client, 'x', 'm5', { qos }),
+							)
+							assert.sameMembers(delivered(publishes), [
+								'm0 -> y',
+								'm1 -> x',
+								'm2 -> x',
+								'm3 -> x',
+								'm4 -> x',
+								'm5 -> x',
+							])
+							// the mapping is usable once written
+							assert.strictEqual(publishes.at(-1).topic, '')
+						},
+					),
+			)
+		}
+	}
+
+	it(
+		'an app-set alias written after an automatic one takes the alias over',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true },
+				{ topicAliasMaximum: 1 },
+				async (client, publishes) => {
+					await Promise.all([
+						publish(client, 'a', 'm1', { qos: 1 }),
+						publish(client, 'x', 'm2', {
+							qos: 1,
+							properties: { topicAlias: 1 },
+						}),
+					])
+					assert.isNotOk(await publish(client, 'a', 'm3', { qos: 1 }))
+					assert.deepEqual(delivered(publishes), [
+						'm1 -> a',
+						'm2 -> x',
+						'm3 -> a',
+					])
+				},
+			),
+	)
+
+	it(
+		'sends a publish that fits only with the alias of a pending one',
+		testOptions,
+		() =>
+			run(
+				{ autoAssignTopicAlias: true },
+				{ topicAliasMaximum: 1, maximumPacketSize: 200 },
+				async (client, publishes) => {
+					const topic = 't'.repeat(150)
+					const payload = 'x'.repeat(100)
+					const errors = await Promise.all([
+						publish(client, topic, 'm1', { qos: 1 }),
+						publish(client, topic, payload, { qos: 1 }),
+					])
+					assert.deepEqual(errors.filter(Boolean), [])
+					assert.deepEqual(delivered(publishes), [
+						`m1 -> ${topic}`,
+						`${payload} -> ${topic}`,
+					])
+				},
+			),
+	)
+
+	it(
+		'refuses a publish whose alias was taken over while it was stored',
+		testOptions,
+		() => {
+			const messageIdProvider = new UniqueMessageIdProvider()
+			return run(
+				{ autoAssignTopicAlias: true, messageIdProvider },
+				{ topicAliasMaximum: 1, maximumPacketSize: 200 },
+				async (client, publishes) => {
+					const topic = 't'.repeat(150)
+					await publish(client, topic, 'm1', { qos: 1 })
+					let calls = 0
+					const refused = new Promise<Error>((resolve) => {
+						client.publish(
+							topic,
+							'x'.repeat(100),
+							{ qos: 1 },
+							(err) => {
+								calls++
+								resolve(err as Error)
+							},
+						)
+					})
+					const messageId = client.getLastMessageId()
+					// written now: takes the only alias
+					client.publish('b', 'm2')
+					assert.match(
+						(await refused)?.message,
+						/packet size \d+ exceeds/,
+					)
+					assert.isNotOk(await publish(client, 'b', 'm3', { qos: 1 }))
+					assert.strictEqual(calls, 1)
+					assert.deepEqual(delivered(publishes), [
+						`m1 -> ${topic}`,
+						'm2 -> b',
+						'm3 -> b',
+					])
+					assert.deepEqual(client.outgoing, {})
+					const stored = await new Promise((resolve) => {
+						client.outgoingStore.get({ messageId }, (err) =>
+							resolve(err),
+						)
+					})
+					assert.instanceOf(stored, Error, 'store entry removed')
+					assert.isTrue(
+						messageIdProvider.register(messageId),
+						'message id freed',
+					)
+				},
+			)
+		},
+	)
 })
