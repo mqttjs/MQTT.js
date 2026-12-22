@@ -3,13 +3,20 @@ import { once } from 'node:events'
 import net, { type AddressInfo } from 'node:net'
 import { assert } from 'chai'
 import { useFakeTimers } from 'sinon'
+import type Connection from 'mqtt-connection'
 import { MqttClient, type IClientOptions } from '../../src'
 import { MqttServer } from './server'
 
+const acceptConnect = (peer: Connection) =>
+	peer.connack({ returnCode: 0, sessionPresent: false })
+
 async function fixture(
 	t: TestContext,
-	options: IClientOptions,
-	{ dropFirstConnect = false, returnCode = 0 } = {},
+	{
+		options = {} as IClientOptions,
+		dropFirstConnect = false,
+		reply = acceptConnect,
+	} = {},
 ) {
 	let attempts = 0
 	let serverConnects = 0
@@ -18,7 +25,7 @@ async function fixture(
 		peer.on('connect', () => {
 			serverConnects++
 			if (dropFirstConnect && serverConnects === 1) peer.stream.destroy()
-			else peer.connack({ returnCode, sessionPresent: false })
+			else reply(peer)
 		})
 	})
 	server.listen(0, '127.0.0.1')
@@ -45,6 +52,12 @@ async function fixture(
 		serverConnects: () => serverConnects,
 	}
 }
+
+/** Not `once()`: it rejects when 'error' fires first. */
+const closed = (client: MqttClient) =>
+	new Promise<void>((resolve) => {
+		client.once('close', () => resolve())
+	})
 
 const invalidOptions: {
 	options: IClientOptions
@@ -74,16 +87,13 @@ for (const { options, message, repair } of invalidOptions) {
 		async (t) => {
 			const { client, clock, attempts, serverConnects } = await fixture(
 				t,
-				options,
+				{ options },
 			)
 			const errored = once(client, 'error')
-			// not once(): it rejects when 'error' fires first
-			const closed = new Promise<void>((resolve) => {
-				client.once('close', () => resolve())
-			})
+			const closing = closed(client)
 			client.connect()
 			const [error] = await errored
-			await closed
+			await closing
 			assert.equal(error.message, message)
 			await clock.tickAsync(100)
 			assert.equal(attempts(), 1, 'invalid CONNECT must not be retried')
@@ -105,14 +115,12 @@ it(
 	'still retries a valid CONNECT after a transport failure',
 	{ timeout: 3000 },
 	async (t) => {
-		const { client, clock, attempts } = await fixture(
-			t,
-			{},
-			{ dropFirstConnect: true },
-		)
-		const closed = once(client, 'close')
+		const { client, clock, attempts } = await fixture(t, {
+			dropFirstConnect: true,
+		})
+		const closing = closed(client)
 		client.connect()
-		await closed
+		await closing
 		const connected = once(client, 'connect')
 		await clock.tickAsync(10)
 		await connected
@@ -120,51 +128,65 @@ it(
 	},
 )
 
-it(
-	'stops retrying when a CONNECT from the reconnect timer is refused',
-	{ timeout: 3000 },
-	async (t) => {
-		const { client, clock, attempts } = await fixture(
-			t,
-			{},
-			{ dropFirstConnect: true },
-		)
-		const errored = once(client, 'error')
-		const dropped = new Promise<void>((resolve) => {
-			client.once('close', () => resolve())
-		})
-		client.connect()
-		await dropped
-		client.options.keepalive = -1
-		await clock.tickAsync(10)
-		const [error] = await errored
-		assert.equal(error.message, 'Invalid keepalive')
-		await clock.tickAsync(100)
-		assert.equal(attempts(), 2)
-		assert.isFalse(client.reconnecting)
-	},
-)
+/** CONNACK, MQTT 5: reason code 0x87, serverKeepAlive sent twice ([MQTT-3.2.2.3]) */
+const connackRepeatingProperty = Buffer.from([
+	0x20, 0x09, 0x00, 0x87, 0x06, 0x13, 0x00, 0x05, 0x13, 0x00, 0x06,
+])
 
-it(
-	'ends the reconnecting state when a reconnect gets a refused CONNACK',
-	{ timeout: 3000 },
-	async (t) => {
-		const { client, clock, attempts } = await fixture(
-			t,
-			{},
-			{ dropFirstConnect: true, returnCode: 5 },
-		)
-		const errored = once(client, 'error')
-		const dropped = new Promise<void>((resolve) => {
-			client.once('close', () => resolve())
-		})
-		client.connect()
-		await dropped
-		await clock.tickAsync(10)
-		const [error] = await errored
-		assert.equal(error.message, 'Connection refused: Not authorized')
-		await clock.tickAsync(100)
-		assert.equal(attempts(), 2)
-		assert.isFalse(client.reconnecting)
+const refusedReconnects: {
+	name: string
+	options?: IClientOptions
+	reply?: (peer: Connection) => void
+	breakOptions?: (options: IClientOptions) => void
+	message: string
+}[] = [
+	{
+		name: 'the encoder refuses the CONNECT',
+		breakOptions: (options) => {
+			options.keepalive = -1
+		},
+		message: 'Invalid keepalive',
 	},
-)
+	{
+		name: 'the CONNACK refuses the connection',
+		reply: (peer) => peer.connack({ returnCode: 5, sessionPresent: false }),
+		message: 'Connection refused: Not authorized',
+	},
+	{
+		name: 'a refusing CONNACK repeats a property',
+		options: { protocolVersion: 5 },
+		reply: (peer) => peer.stream.write(connackRepeatingProperty),
+		message:
+			'Protocol error: CONNACK property serverKeepAlive included more than once',
+	},
+]
+for (const {
+	name,
+	options,
+	reply,
+	breakOptions,
+	message,
+} of refusedReconnects) {
+	it(
+		`ends the reconnecting state when ${name} on a reconnect`,
+		{ timeout: 3000 },
+		async (t) => {
+			const { client, clock, attempts } = await fixture(t, {
+				options,
+				dropFirstConnect: true,
+				reply,
+			})
+			const errored = once(client, 'error')
+			const dropping = closed(client)
+			client.connect()
+			await dropping
+			breakOptions?.(client.options)
+			await clock.tickAsync(10)
+			const [error] = await errored
+			assert.equal(error.message, message)
+			await clock.tickAsync(100)
+			assert.equal(attempts(), 2)
+			assert.isFalse(client.reconnecting)
+		},
+	)
+}
