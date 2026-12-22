@@ -5,7 +5,11 @@ import net, { type AddressInfo } from 'node:net'
 import { setImmediate as immediate } from 'node:timers/promises'
 import mqttPacket from 'mqtt-packet'
 import { assert } from 'chai'
-import { MqttClient } from '../../src'
+import {
+	MqttClient,
+	DefaultMessageIdProvider,
+	type IClientOptions,
+} from '../../src'
 
 async function fixture(
 	t: TestContext,
@@ -100,7 +104,7 @@ async function fixture(
 async function rawBroker(
 	t: TestContext,
 	onPacket: (socket: net.Socket, packet: mqttPacket.Packet) => void,
-	options: { reconnectPeriod?: number } = {},
+	options: IClientOptions = {},
 ) {
 	const server = net.createServer((socket) => {
 		socket.on('error', () => {})
@@ -189,6 +193,97 @@ describe('subscriptions queued while offline', () => {
 			const rejected = rejects(queued, /Connection closed/)
 			await client.endAsync()
 			await rejected
+		},
+	)
+	it(
+		'fails a queued subscription whose message id is refused on delivery',
+		{ timeout: 5000 },
+		async (t) => {
+			class RefusingProvider extends DefaultMessageIdProvider {
+				register() {
+					return false
+				}
+			}
+			const client = await rawBroker(
+				t,
+				(socket, packet) => {
+					if (packet.cmd === 'connect') {
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'connack',
+								returnCode: 0,
+								sessionPresent: false,
+							}),
+						)
+					}
+				},
+				{
+					reconnectPeriod: 60_000,
+					resubscribe: false,
+					messageIdProvider: new RefusingProvider(),
+				},
+			)
+			await once(client, 'connect')
+			client.stream.destroy()
+			await once(client, 'close')
+			const queued = client.subscribeAsync('queued')
+			const rejected = rejects(queued, /already in use/)
+			client.reconnect()
+			await rejected
+			assert.deepEqual(client.outgoing, {})
+		},
+	)
+	it(
+		'does not send queued requests on a reconnect() after end()',
+		{ timeout: 5000 },
+		async (t) => {
+			const requested: string[] = []
+			const client = await rawBroker(
+				t,
+				(socket, packet) => {
+					if (packet.cmd === 'connect') {
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'connack',
+								returnCode: 0,
+								sessionPresent: false,
+							}),
+						)
+					} else if (packet.cmd === 'subscribe') {
+						requested.push(
+							...packet.subscriptions.map((sub) => sub.topic),
+						)
+						socket.write(
+							mqttPacket.generate({
+								cmd: 'suback',
+								messageId: packet.messageId,
+								granted: packet.subscriptions.map(() => 0),
+							}),
+						)
+					} else if (packet.cmd === 'unsubscribe') {
+						requested.push(...packet.unsubscriptions)
+					}
+				},
+				{ reconnectPeriod: 60_000, resubscribe: false },
+			)
+			await once(client, 'connect')
+			client.stream.destroy()
+			await once(client, 'close')
+			const queued = Promise.allSettled([
+				client.subscribeAsync('queued'),
+				client.unsubscribeAsync('removed'),
+			])
+			await client.endAsync()
+			const results = await queued
+			assert.deepEqual(
+				results.map((r) => r.status),
+				['rejected', 'rejected'],
+			)
+			const connected = once(client, 'connect')
+			client.reconnect()
+			await connected
+			await client.subscribeAsync('barrier')
+			assert.deepEqual(requested, ['barrier'])
 		},
 	)
 	it(

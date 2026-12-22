@@ -949,6 +949,16 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						'messageId: %d has already used. The message is skipped and removed.',
 						packet.messageId,
 					)
+					// a dropped request gets no ack, so settle its kept callback here
+					const pending = this.outgoing[packet.messageId]
+					if (pending?.volatile && pending.cmd === packet.cmd) {
+						delete this.outgoing[packet.messageId]
+						pending.cb(
+							new Error(
+								`Message id ${packet.messageId} is already in use`,
+							),
+						)
+					}
 					deliver()
 				}
 			}
@@ -2226,6 +2236,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// No connection is left to acknowledge queued requests, so fail them now.
 		if (this._closedStreams.has(this.stream)) {
 			this._flushVolatile()
+			// their callbacks just failed, so a later reconnect() must not send them
+			for (let i = this.queue.length - 1; i >= 0; i--) {
+				const { cmd } = this.queue[i].packet
+				if (cmd === 'subscribe' || cmd === 'unsubscribe') {
+					this.queue.splice(i, 1)
+				}
+			}
 		}
 
 		if (!force && Object.keys(this.outgoing).length > 0) {
