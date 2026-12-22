@@ -6,6 +6,7 @@ import mqttPacket, {
 	type IConnackPacket,
 	type IDisconnectPacket,
 	type IPublishPacket,
+	type IPubrelPacket,
 	type ISubscribePacket,
 	type ISubscription,
 	type IUnsubscribePacket,
@@ -2676,6 +2677,35 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 	}
 
+	/**
+	 * Sends a PUBREL the outgoing store refused: a PUBREC has to be answered
+	 * with a PUBREL [MQTT-4.3.3-4]. `stream` is the connection of the PUBREC.
+	 */
+	private _sendUnstoredPubrel(
+		packet: IPubrelPacket,
+		stream: IStream,
+		err: Error,
+	) {
+		this.log(
+			'_sendUnstoredPubrel :: put error for messageId %d, sending anyway: %o',
+			packet.messageId,
+			err,
+		)
+		// an async store may answer once that connection is gone: the replay then
+		// sends the PUBLISH again, and its new PUBREC gets the PUBREL
+		if (this.connected && this.stream === stream) {
+			const pending = this.outgoing[packet.messageId]
+			if (pending) {
+				// the store still holds the PUBLISH: the replay in `_onConnect`
+				// must send the PUBREL instead
+				pending.cmd = 'pubrel'
+			}
+			this._writePacket(packet)
+		}
+		// last: it throws when nothing listens
+		this.emit('error', err)
+	}
+
 	private _storeAndSend(
 		packet: Packet,
 		cb: DoneCallback,
@@ -2701,8 +2731,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				return cb && cb(err)
 			}
 		}
+		const { stream } = this
 		this.outgoingStore.put(storePacket, (err2) => {
 			if (err2) {
+				if (packet.cmd === 'pubrel') {
+					this._sendUnstoredPubrel(packet, stream, err2)
+					return
+				}
 				return cb && cb(err2)
 			}
 			cbStorePut()
@@ -3378,7 +3413,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
-				const packet2 = outStore.read(1)
+				let packet2 = outStore.read(1)
 
 				let cb: PacketCallback
 
@@ -3386,6 +3421,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					// read when data is available in the future
 					outStore.once('readable', storeDeliver)
 					return
+				}
+
+				// The store refused the PUBREL of this PUBLISH: once a PUBREL is
+				// sent, the PUBLISH must not be sent again [MQTT-4.3.3-6].
+				if (
+					packet2.cmd === 'publish' &&
+					this.outgoing[packet2.messageId]?.cmd === 'pubrel'
+				) {
+					packet2 = {
+						cmd: 'pubrel',
+						qos: 2,
+						messageId: packet2.messageId,
+					}
 				}
 
 				// Skip already processed store packets
