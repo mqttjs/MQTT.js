@@ -6,20 +6,16 @@ const path = require('path')
 const { version } = require('./package.json');
 
 const outdir = 'dist'
-// ESM from src: named exports are live bindings, not copies of a CommonJS object (#2074)
-const cjsEntry = './build/index.js'
-const esmEntry = './src/index.ts'
+// Build every bundle from the TypeScript source, not tsc's CommonJS output (#2156)
+const srcEntry = './src/index.ts'
 
 /**
  * @type {import('esbuild').BuildOptions}
  */
 const options = {
-    entryPoints: [cjsEntry],
+    entryPoints: [srcEntry],
     bundle: true,
-    outfile: `${outdir}/mqtt.js`,
-    format: 'iife',
     platform: 'browser',
-    globalName: 'mqtt',
     sourcemap: false, // this can be enabled while debugging, if we decide to keep this enabled we should also ship the `src` folder to npm
     plugins: [
         {
@@ -82,9 +78,18 @@ const options = {
     ],
 }
 
+const iifeOptions = {
+    ...options,
+    outfile: `${outdir}/mqtt.js`,
+    format: 'iife',
+    globalName: 'mqtt',
+    // Match the ESM default export instead of esbuild's CommonJS wrapper,
+    // which would add `default` and `__esModule` to window.mqtt (#2156)
+    footer: { js: 'mqtt = mqtt.default' },
+}
+
 const esmOptions = {
     ...options,
-    entryPoints: [esmEntry],
     outfile: `${outdir}/mqtt.esm.js`,
     format: 'esm',
     minify: true,
@@ -93,8 +98,8 @@ const esmOptions = {
 async function run() {
     const start = Date.now()
     await rimraf(outdir)
-    await build(options)
-    await build({ ...options, minify: true, outfile: `${outdir}/mqtt.min.js` })
+    await build(iifeOptions)
+    await build({ ...iifeOptions, minify: true, outfile: `${outdir}/mqtt.min.js` })
     await build(esmOptions)
 
     console.log(`Build time: ${Date.now() - start}ms`)
@@ -115,4 +120,4 @@ if (require.main === module) {
     })
 }
 
-module.exports = { options, esmOptions }
+module.exports = { options, iifeOptions, esmOptions }
