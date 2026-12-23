@@ -120,7 +120,15 @@ export const nextTick =
 			}
 
 export function formatUrlHost(host: string): string {
-	return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+	if (!host.includes(':')) {
+		return host
+	}
+	const bare =
+		host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+	// RFC 6874 section 2: in a URI, the % separating an IPv6 zone ID from
+	// the address must be percent-encoded as %25. An already-encoded
+	// separator is left alone so it is not encoded twice.
+	return `[${bare.replace(/%(?!25)/, '%25')}]`
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
