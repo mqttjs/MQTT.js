@@ -578,6 +578,9 @@ Any stream error that has an error `code` (Node.js only) is emitted as an
 - `EADDRINUSE`
 - `ENOTFOUND`
 
+An `outgoingStore` that fails to save the PUBREL of a QoS 2 publish is reported
+here too. The PUBREL is sent anyway, so the publish can still complete.
+
 #### Event `'end'`
 
 `function () {}`
