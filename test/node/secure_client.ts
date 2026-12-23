@@ -18,6 +18,7 @@ const ports = getPorts(5)
 const port = ports.PORT
 const sniPort = ports.PORTAND40
 const closingPort = ports.PORTAND41
+const ipSanPort = ports.PORTAND42
 const KEY = path.join(__dirname, 'helpers', 'tls-key.pem')
 const CERT = path.join(__dirname, 'helpers', 'tls-cert.pem')
 const WRONG_CERT = path.join(__dirname, 'helpers', 'wrong-cert.pem')
@@ -25,6 +26,9 @@ const WRONG_CERT = path.join(__dirname, 'helpers', 'wrong-cert.pem')
 const SNI_KEY = path.join(__dirname, 'helpers', 'sni-key.pem')
 const SNI_CERT = path.join(__dirname, 'helpers', 'sni-cert.pem')
 const SNI_HOSTNAME = 'mqtt.example.test'
+// Certificate valid only for the IP 127.0.0.1 (SAN `IP:127.0.0.1`).
+const IP_SAN_KEY = path.join(__dirname, 'helpers', 'ip-key.pem')
+const IP_SAN_CERT = path.join(__dirname, 'helpers', 'ip-cert.pem')
 
 const serverListener: MqttServerListener = (client) => {
 	// this is the Server's MQTT Client
@@ -99,6 +103,14 @@ const sniServer = new MqttSecureServer(
 	serverListener,
 ).listen(sniPort)
 
+const ipSanServer = new MqttSecureServer(
+	{
+		key: fs.readFileSync(IP_SAN_KEY),
+		cert: fs.readFileSync(IP_SAN_CERT),
+	},
+	serverListener,
+).listen(ipSanPort)
+
 describe('MqttSecureClient', () => {
 	const config = { protocol: 'mqtts', port, rejectUnauthorized: false }
 
@@ -111,6 +123,10 @@ describe('MqttSecureClient', () => {
 		if (sniServer.listening) {
 			sniServer.close()
 		}
+
+		if (ipSanServer.listening) {
+			ipSanServer.close()
+		}
 	})
 
 	abstractClientTests(server, config, ports)
@@ -120,12 +136,12 @@ describe('MqttSecureClient', () => {
 
 		afterEach(() => proxy?.destroy())
 
-		// Relays the one proxied connection to the TLS server on `port`.
-		async function startProxy(): Promise<string> {
+		// Relays the one proxied connection to the TLS server on `target`.
+		async function startProxy(target = port): Promise<string> {
 			proxy = new MockServer5()
 			const proxyPort = await proxy.start()
 			proxy.connect.then((socket) => {
-				const upstream = net.connect(port, '127.0.0.1')
+				const upstream = net.connect(target, '127.0.0.1')
 				pipeline(socket, upstream, socket, () => {})
 			})
 			// socks5h: the proxy gets the name, so a `::1`-first localhost can't
@@ -169,6 +185,20 @@ describe('MqttSecureClient', () => {
 				(err as NodeJS.ErrnoException).code,
 				'ERR_TLS_CERT_ALTNAME_INVALID',
 			)
+		})
+
+		it('should connect to a broker given by IP whose certificate lists that IP', async () => {
+			const client = mqtt.connect(`mqtts://127.0.0.1:${ipSanPort}`, {
+				ca: [fs.readFileSync(IP_SAN_CERT)],
+				rejectUnauthorized: true,
+				reconnectPeriod: 0,
+				socksProxy: await startProxy(ipSanPort),
+			})
+
+			await new Promise<void>((resolve, reject) => {
+				client.once('error', reject)
+				client.once('connect', () => resolve())
+			}).finally(() => client.end(true))
 		})
 	})
 
