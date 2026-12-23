@@ -120,7 +120,18 @@ export const nextTick =
 			}
 
 export function formatUrlHost(host: string): string {
-	return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+	if (!host.includes(':')) {
+		return host
+	}
+	const bracketed = host.startsWith('[') && host.endsWith(']')
+	if (host.startsWith('[') && !bracketed) {
+		return host
+	}
+	const inner = bracketed ? host.slice(1, -1) : host
+	// A zone ID separator must be percent-encoded in a URL (RFC 6874),
+	// but an already encoded separator must not be encoded again.
+	const encoded = inner.replace(/%(?![0-9A-Fa-f]{2})/g, '%25')
+	return `[${encoded}]`
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports

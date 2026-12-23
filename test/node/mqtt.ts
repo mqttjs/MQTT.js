@@ -138,6 +138,14 @@ describe('mqtt', () => {
 			formatUrlHost('example.com').should.equal('example.com')
 		})
 
+		it('should percent-encode the zone separator of an IPv6 host in URLs', () => {
+			formatUrlHost('fe80::1%eth0').should.equal('[fe80::1%25eth0]')
+			formatUrlHost('[fe80::1%eth0]').should.equal('[fe80::1%25eth0]')
+			// Already encoded input is left alone instead of double-encoded.
+			formatUrlHost('fe80::1%25eth0').should.equal('[fe80::1%25eth0]')
+			formatUrlHost('[fe80::1%25eth0]').should.equal('[fe80::1%25eth0]')
+		})
+
 		it('should return an MqttClient with username and password options set', function _test(t, done) {
 			const c = mqtt.connect('mqtt://user@localhost:1883')
 
