@@ -2752,6 +2752,49 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
+		'should reconnect after a refused CONNACK that repeats a property with reconnectOnConnackError',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			let connects = 0
+			let code: number | string
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					connects++
+					if (connects === 2) {
+						client.end(true, () =>
+							server2.close(() =>
+								done(
+									// a plain refusal, code 0x86, also reconnects
+									code !== 0x82 &&
+										new Error(`refused with code ${code}`),
+								),
+							),
+						)
+						return
+					}
+					serverClient.stream.write(
+						// 0x86 Bad User Name or Password
+						connackWithProperties(
+							[0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+							0x86,
+						),
+					)
+				})
+			}).listen(ports.PORTAND360)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND360,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+				reconnectOnConnackError: true,
+			})
+			client.on('error', (err: ErrorWithReasonCode) => {
+				code = err.code
+			})
+		},
+	)
+
+	it(
 		'should accept a CONNACK that repeats a User Property',
 		{ timeout: 5000 },
 		function _test(t, done) {
