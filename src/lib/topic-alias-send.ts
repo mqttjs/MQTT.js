@@ -38,11 +38,21 @@ export default class TopicAliasSend {
 	 * @returns {Boolean} - if success return true otherwise false
 	 */
 	put(topic: string, alias: number): boolean {
-		if (alias === 0 || alias > this.max) {
+		// [MQTT-3.3.2-8]: a Topic Alias of 0 is not permitted; the alias is
+		// a two byte integer, so negative, fractional and NaN values cannot
+		// be sent either
+		if (!Number.isInteger(alias) || alias < 1 || alias > this.max) {
 			return false
 		}
+		// a topic holds one alias: re-registering it under a new alias
+		// frees the previous one instead of leaving it occupied
+		const previousAlias = this.topicToAlias[topic]
+		if (previousAlias !== undefined && previousAlias !== alias) {
+			this.aliasToTopic.delete(previousAlias)
+			this.numberAllocator.free(previousAlias)
+		}
 		const entry = this.aliasToTopic.get(alias)
-		if (entry) {
+		if (entry !== undefined && entry !== topic) {
 			delete this.topicToAlias[entry]
 		}
 		this.aliasToTopic.set(alias, topic)
