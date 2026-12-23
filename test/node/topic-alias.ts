@@ -1,5 +1,6 @@
 import { assert } from 'chai'
 import { describe, it } from 'node:test'
+import type { IPublishPacket } from 'mqtt-packet'
 import TopicAliasSend from '../../src/lib/topic-alias-send'
 
 describe('TopicAliasSend', () => {
@@ -29,5 +30,33 @@ describe('TopicAliasSend', () => {
 		assert.isUndefined(t.getAliasByTopic('__proto__'))
 		assert.equal(t.getAliasByTopic('test3'), 1)
 		assert.equal(t.length, 2)
+	})
+
+	it('should resolve a reserved alias by alias only, until it is released', () => {
+		const t = new TopicAliasSend(1)
+		const x = {
+			cmd: 'publish',
+			topic: 'x',
+			properties: { topicAlias: 1 },
+		} as IPublishPacket
+		const y = { ...x, topic: 'y' }
+		t.put('a', 1)
+		assert.isTrue(t.reserve(x))
+		assert.isTrue(t.reserve(y))
+		assert.equal(t.getTopicByAlias(1), 'y')
+		assert.equal(t.getAliasByTopic('a'), 1)
+		assert.isUndefined(t.getAliasByTopic('y'))
+		// `y` took the alias from `x`
+		t.release(x)
+		assert.equal(t.getTopicByAlias(1), 'y')
+		t.release(y)
+		assert.equal(t.getTopicByAlias(1), 'a')
+		assert.isFalse(t.reserve({ ...x, properties: { topicAlias: 2 } }))
+		// a mapping the app sets later wins, an automatic one does not
+		t.reserve(x)
+		t.put('auto', 1)
+		assert.equal(t.getTopicByAlias(1), 'x')
+		assert.isTrue(t.putAppSet('b', 1))
+		assert.equal(t.getTopicByAlias(1), 'b')
 	})
 })

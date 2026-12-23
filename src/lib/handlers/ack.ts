@@ -218,9 +218,7 @@ const handleAck: PacketHandler = (client, packet) => {
 			client.emit('error', new Error('unrecognized packet type'))
 	}
 
-	if (client.disconnecting && Object.keys(client.outgoing).length === 0) {
-		client.emit('outgoingEmpty')
-	}
+	client['_checkOutgoingEmpty']()
 }
 
 export default handleAck
