@@ -85,7 +85,13 @@ const iifeOptions = {
     globalName: 'mqtt',
     // Match the ESM default export instead of esbuild's CommonJS wrapper,
     // which would add `default` and `__esModule` to window.mqtt (#2156)
-    footer: { js: 'mqtt = mqtt.default' },
+    footer: { js: 'mqtt = mqtt.default;' },
+}
+
+const minOptions = {
+    ...iifeOptions,
+    minify: true,
+    outfile: `${outdir}/mqtt.min.js`,
 }
 
 const esmOptions = {
@@ -99,7 +105,7 @@ async function run() {
     const start = Date.now()
     await rimraf(outdir)
     await build(iifeOptions)
-    await build({ ...iifeOptions, minify: true, outfile: `${outdir}/mqtt.min.js` })
+    await build(minOptions)
     await build(esmOptions)
 
     console.log(`Build time: ${Date.now() - start}ms`)
@@ -120,4 +126,4 @@ if (require.main === module) {
     })
 }
 
-module.exports = { options, iifeOptions, esmOptions }
+module.exports = { options, iifeOptions, minOptions, esmOptions }

@@ -5,7 +5,8 @@ import { build } from 'esbuild/lib/main'
 import { runInNewContext } from 'node:vm'
 import path from 'node:path'
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { options, iifeOptions, esmOptions } = require('../../esbuild.js')
+const esbuildConfig = require('../../esbuild.js')
+const { options, iifeOptions, minOptions, esmOptions } = esbuildConfig
 
 const PINGREQ = [0xc0, 0]
 
@@ -15,7 +16,7 @@ describe('browser bundle', () => {
 			...options,
 			// build the probe below in memory instead of the real entry
 			entryPoints: undefined,
-			outfile: undefined,
+			format: 'iife',
 			write: false,
 			globalName: 'probe',
 			stdin: {
@@ -74,14 +75,7 @@ describe('browser bundle', () => {
 		const expectedExports = esm.metafile.outputs[
 			esmOptions.outfile
 		].exports.filter((name) => name !== 'default')
-		const bundles = [
-			iifeOptions,
-			{
-				...iifeOptions,
-				minify: true,
-				outfile: 'dist/mqtt.min.js',
-			},
-		]
+		const bundles = [iifeOptions, minOptions]
 
 		for (const bundleOptions of bundles) {
 			const { metafile, outputFiles } = await build({
@@ -107,13 +101,18 @@ describe('browser bundle', () => {
 				clearInterval,
 				navigator: { language: 'en-US' },
 			}
-			runInNewContext(outputFiles[0].text, context)
+			// Append an IIFE to verify the bundle ends cleanly when concatenated.
+			runInNewContext(
+				`${outputFiles[0].text}\n(function () {})()`,
+				context,
+			)
 
 			assert.sameMembers(
-				Object.keys(context.mqtt),
+				Object.getOwnPropertyNames(context.mqtt),
 				expectedExports,
 				`${bundleOptions.outfile} exports differ from the ESM default export`,
 			)
+			assert.isFunction(context.mqtt.connect)
 			assert.notProperty(context.mqtt, 'default')
 			assert.notProperty(context.mqtt, '__esModule')
 			assert.throws(() => {
