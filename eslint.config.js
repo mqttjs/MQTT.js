@@ -77,6 +77,16 @@ module.exports = defineConfig([{
             "disallowTypeAnnotations": true,
         }],
     },
+}, {
+    files: ["test/**"],
+
+    rules: {
+        "no-restricted-properties": ["error", {
+            object: "process",
+            property: "exit",
+            message: "Do not call process.exit in tests: the runner loses the result of the last test (#2109).",
+        }],
+    },
 }, globalIgnores([
     "types/",
     "examples/",
