@@ -2725,10 +2725,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			}
 			cbStorePut()
 			// a mapping ends with its connection (MQTT 5 3.3.2.3.4), and the new
-			// server has its own limits: send the stored copy, after the CONNACK
-			const streamChanged =
-				packet.cmd === 'publish' && this.stream !== stream
-			if (!this.connected || streamChanged) {
+			// server has its own limits: send the stored copy, after the CONNACK.
+			// A PUBREL must not overtake its PUBLISH in the replay [MQTT-4.3.3-6].
+			if (!this.connected || this.stream !== stream) {
 				this.log(
 					'storeAndSend :: connection changed, %s %d waits for the replay',
 					packet.cmd,

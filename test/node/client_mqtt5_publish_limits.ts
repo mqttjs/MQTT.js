@@ -1722,6 +1722,36 @@ describe('MQTT 5.0 stored QoS 1/2 publishes', () => {
 	)
 
 	it(
+		'does not send a PUBREL ahead of its replayed PUBLISH',
+		testOptions,
+		() => {
+			const store = new mqtt.Store()
+			return runReconnect(
+				// 3.1.1 replays the PUBLISH whatever Session Present says
+				{ outgoingStore: store, protocolVersion: 4 },
+				async (client, events, secondConnect) => {
+					const sent = publish(client, 'a', 'm1', { qos: 2 })
+					// the next `put` is the one of the PUBREL
+					const finishPut = await holdNextPut(store)
+					client.stream.destroy()
+					const sendConnack = await secondConnect
+					const { createStream } = store
+					store.createStream = () => {
+						store.createStream = createStream
+						const stream = store.createStream()
+						// connected, and the replay holds the PUBLISH
+						finishPut()
+						return stream
+					}
+					sendConnack()
+					assert.isNotOk(await sent)
+					assert.deepEqual(events, ['connack', 'm1 dup', 'pubrel'])
+				},
+			)
+		},
+	)
+
+	it(
 		'does not write a PUBREL before the CONNACK of a new connection',
 		testOptions,
 		() => {
