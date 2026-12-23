@@ -3118,6 +3118,24 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
+		it('should treat null options as no options', function _test(t, done) {
+			const client = connect()
+			let received = false
+
+			client.unsubscribe('test', null, (err) => {
+				assert.ifError(err)
+				assert(received)
+				client.end(done)
+			})
+
+			server.once('client', (serverClient) => {
+				serverClient.once('unsubscribe', (packet) => {
+					assert.include(packet.unsubscriptions, 'test')
+					received = true
+				})
+			})
+		})
+
 		it('should send an unsubscribe packet', function _test(t, done) {
 			const client = connect()
 			const topic = 'topic'

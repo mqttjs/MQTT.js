@@ -2072,11 +2072,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			return this
 		}
 
+		// `null` means no options, as in subscribe()
+		const properties =
+			typeof opts === 'object' ? opts?.properties : undefined
+
 		// before it is queued for the next connection
-		const overlong = this._overlongField(
-			topic,
-			typeof opts === 'object' ? opts.properties : undefined,
-		)
+		const overlong = this._overlongField(topic, properties)
 		if (overlong) {
 			this.log('unsubscribe :: refused, %s is too long', overlong)
 			setImmediate(callback, overlongError('Unsubscribe', overlong))
@@ -2112,8 +2113,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				})
 			}
 
-			if (typeof opts === 'object' && opts.properties) {
-				packet.properties = opts.properties
+			if (properties) {
+				packet.properties = properties
 			}
 
 			this.outgoing[packet.messageId] = {
