@@ -5,7 +5,8 @@ import { build } from 'esbuild/lib/main'
 import { runInNewContext } from 'node:vm'
 import path from 'node:path'
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { options, esmOptions } = require('../../esbuild.js')
+const esbuildConfig = require('../../esbuild.js')
+const { options, iifeOptions, minOptions, esmOptions } = esbuildConfig
 
 const PINGREQ = [0xc0, 0]
 
@@ -15,7 +16,7 @@ describe('browser bundle', () => {
 			...options,
 			// build the probe below in memory instead of the real entry
 			entryPoints: undefined,
-			outfile: undefined,
+			format: 'iife',
 			write: false,
 			globalName: 'probe',
 			stdin: {
@@ -63,6 +64,62 @@ describe('browser bundle', () => {
 			0,
 			'bundle scheduled a timer: some process import bypassed the shim',
 		)
+	})
+
+	it('builds the IIFE bundles from src with the ESM default export as their global (#2156)', async () => {
+		const esm = await build({
+			...esmOptions,
+			write: false,
+			metafile: true,
+		})
+		const expectedExports = esm.metafile.outputs[
+			esmOptions.outfile
+		].exports.filter((name) => name !== 'default')
+		const bundles = [iifeOptions, minOptions]
+
+		for (const bundleOptions of bundles) {
+			const { metafile, outputFiles } = await build({
+				...bundleOptions,
+				write: false,
+				metafile: true,
+			})
+			const inputs = Object.keys(metafile.inputs)
+			assert.include(inputs, 'src/index.ts')
+			assert.notOk(
+				inputs.some((input) => input.startsWith('build/')),
+				`${bundleOptions.outfile} pulls in build/: it must be built from src`,
+			)
+
+			// The IIFE only needs browser globals that its module initializers read.
+			const context: Record<string, any> = {
+				AbortController,
+				AbortSignal,
+				queueMicrotask,
+				setTimeout,
+				clearTimeout,
+				setInterval,
+				clearInterval,
+				navigator: { language: 'en-US' },
+			}
+			// Append an IIFE to verify the bundle ends cleanly when concatenated.
+			runInNewContext(
+				`${outputFiles[0].text}\n(function () {})()`,
+				context,
+			)
+
+			assert.sameMembers(
+				Object.getOwnPropertyNames(context.mqtt),
+				expectedExports,
+				`${bundleOptions.outfile} exports differ from the ESM default export`,
+			)
+			assert.isFunction(context.mqtt.connect)
+			assert.notProperty(context.mqtt, 'default')
+			assert.notProperty(context.mqtt, '__esModule')
+			assert.throws(() => {
+				'use strict'
+				context.mqtt.connect = () => {}
+			}, TypeError)
+		}
 	})
 
 	it('builds the ESM bundle from src with the same exports as build/index.js (#2074)', async () => {
