@@ -2795,6 +2795,80 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
+		'should reconnect after an accepting CONNACK that repeats a property without reconnectOnConnackError',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			let connects = 0
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					connects++
+					if (connects === 2) {
+						client.end(true, () => server2.close(() => done()))
+						return
+					}
+					serverClient.stream.write(
+						connackWithProperties([
+							0x13, 0x00, 0x05, 0x13, 0x00, 0x06,
+						]),
+					)
+				})
+			}).listen(ports.PORTAND363)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND363,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+			})
+			client.on('error', () => {})
+		},
+	)
+
+	for (const { name, properties, port } of [
+		{ name: 'plain', properties: [], port: ports.PORTAND361 },
+		{
+			name: 'malformed',
+			properties: [0x13, 0x00, 0x05, 0x13, 0x00, 0x06],
+			port: ports.PORTAND362,
+		},
+	]) {
+		it(
+			`should emit error, offline and close in that order after a ${name} refused CONNACK with reconnectOnConnackError`,
+			{ timeout: 5000 },
+			function _test(t, done) {
+				const server2 = new MqttServer((serverClient) => {
+					serverClient.on('connect', () => {
+						serverClient.stream.write(
+							// 0x86 Bad User Name or Password
+							connackWithProperties(properties, 0x86),
+						)
+					})
+				}).listen(port)
+				const client = mqtt.connect({
+					host: 'localhost',
+					port,
+					protocolVersion: 5,
+					reconnectOnConnackError: true,
+				})
+				const events: string[] = []
+				client.once('error', () => events.push('error'))
+				client.once('offline', () => events.push('offline'))
+				client.once('close', () => {
+					client.end(true, () =>
+						server2.close(() => {
+							try {
+								assert.deepEqual(events, ['error', 'offline'])
+							} catch (err) {
+								return done(err)
+							}
+							done()
+						}),
+					)
+				})
+			},
+		)
+	}
+
+	it(
 		'should accept a CONNACK that repeats a User Property',
 		{ timeout: 5000 },
 		function _test(t, done) {
