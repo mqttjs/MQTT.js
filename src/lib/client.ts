@@ -707,6 +707,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	private _deferredReconnect: () => void
 
 	/**
+	 * True from a graceful `end()` that has to wait for the acks of `outgoing`
+	 * until the connection is closed.
+	 */
+	private _endAwaitsAcks: boolean
+
+	/**
 	 * The packet pump `connect()` created last. A handler reaches its own pump
 	 * through the arguments it was called with, and compares it against this
 	 * one to tell whether the connection its packet came from is still the
@@ -876,6 +882,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this.connected = false
 		// Are we disconnecting?
 		this.disconnecting = false
+		// Is a graceful end() waiting for acks?
+		this._endAwaitsAcks = false
 		// Are we reconnecting?
 		this.reconnecting = false
 		// Packet queue
@@ -2210,6 +2218,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		const closeStores = () => {
+			this._endAwaitsAcks = false
 			// a subscribe or unsubscribe made after the stream closed saw no
 			// 'close' event to flush it
 			this._flushVolatile()
@@ -2334,6 +2343,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this.removeListener('outgoingEmpty', onOutgoingEmpty)
 				finish()
 			}
+			this._endAwaitsAcks = true
 			this.once('outgoingEmpty', onOutgoingEmpty)
 			this.once('close', onClose)
 		} else {
@@ -3404,8 +3414,19 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
+				// `end()` waits for the publishes in `outgoing` only: the others
+				// stay in the store
+				if (this._endAwaitsAcks && !this.outgoing[packet2.messageId]) {
+					// a synchronous store would otherwise recurse once per packet
+					nextTick(storeDeliver)
+					return
+				}
+
 				// Avoid unnecessary stream read operations when disconnected
-				if (!this.disconnecting && !this.reconnectTimer) {
+				if (
+					(!this.disconnecting || this._endAwaitsAcks) &&
+					!this.reconnectTimer
+				) {
 					cb = this.outgoing[packet2.messageId]
 						? this.outgoing[packet2.messageId].cb
 						: null
@@ -3448,6 +3469,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			}
 
 			outStore.on('end', () => {
+				if (this._endAwaitsAcks) {
+					// the last publish `end()` waits for may have failed without an ack
+					if (Object.keys(this.outgoing).length === 0) {
+						this.emit('outgoingEmpty')
+					}
+					// 'close' flushes the publishes queued behind the replay
+					return
+				}
 				let allProcessed = true
 				for (const id in this._packetIdsDuringStoreProcessing) {
 					if (!this._packetIdsDuringStoreProcessing[id]) {
