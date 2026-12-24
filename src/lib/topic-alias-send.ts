@@ -14,7 +14,7 @@ export default class TopicAliasSend {
 
 	private topicToAlias: Record<string, number>
 
-	private max: number
+	public readonly max: number
 
 	private numberAllocator: NumberAllocator
 
