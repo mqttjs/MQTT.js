@@ -2794,6 +2794,35 @@ describe('MQTT 5.0', () => {
 		},
 	)
 
+	it(
+		'should reconnect after an accepting CONNACK that repeats a property without reconnectOnConnackError',
+		{ timeout: 5000 },
+		function _test(t, done) {
+			let connects = 0
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					connects++
+					if (connects === 2) {
+						client.end(true, () => server2.close(() => done()))
+						return
+					}
+					serverClient.stream.write(
+						connackWithProperties([
+							0x13, 0x00, 0x05, 0x13, 0x00, 0x06,
+						]),
+					)
+				})
+			}).listen(ports.PORTAND363)
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: ports.PORTAND363,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+			})
+			client.on('error', () => {})
+		},
+	)
+
 	for (const { name, properties, port } of [
 		{ name: 'plain', properties: [], port: ports.PORTAND361 },
 		{
