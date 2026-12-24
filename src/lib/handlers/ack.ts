@@ -1,6 +1,6 @@
 // Other Socket Errors: EADDRINUSE, ECONNRESET, ENOTFOUND, ETIMEDOUT.
 
-import { type Packet } from 'mqtt-packet'
+import { type IPublishPacket, type Packet } from 'mqtt-packet'
 import { type PacketHandler, ErrorWithReasonCode } from '../shared'
 
 export const ReasonCodes = {
@@ -168,7 +168,18 @@ const handleAck: PacketHandler = (client, packet) => {
 					cb(err, packet)
 				})
 			} else {
-				client['_sendPacket'](response)
+				// The PUBREL is stored before it is sent, so a store that refuses
+				// it would otherwise drop the error: no callback, no `error`
+				// event, and the publish left pending (#2166).
+				client['_sendPacket'](response, (sendErr?: Error) => {
+					if (sendErr) {
+						client['_failPublish'](
+							response as unknown as IPublishPacket,
+							sendErr,
+							cb,
+						)
+					}
+				})
 			}
 			break
 		}
