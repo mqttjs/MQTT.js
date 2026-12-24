@@ -51,6 +51,56 @@ const handleConnack = (
 	const version = options.protocolVersion
 	const rc = version === 5 ? packet.reasonCode : packet.returnCode
 
+	// Drop the rest of the chunk, then tear down, then emit. The order is
+	// load-bearing on every step:
+	//
+	// - `_write` parses a whole TCP chunk into the pump's queue before the
+	//   first packet is handled, so the queue still holds packets from a
+	//   broker we just declared in violation. `handlers/index.ts` calls the
+	//   pump callback once this handler returns, so without the discard the
+	//   attacker's `[CONNACK][CONNACK][PUBLISH]` chunk still delivers its
+	//   PUBLISHes: `message` events after `close`, `incomingStore` entries
+	//   nothing will ever ack, and PUBACK/PUBREC writes to a destroyed
+	//   stream. Discarding first is also what keeps the closure we empty
+	//   the one we are abandoning -- `_cleanUp` runs user callbacks that
+	//   can re-enter `connect()`, which replaces the client's current pump.
+	// - `_cleanUp` runs before the `emit`. `emit('error')` throws
+	//   synchronously when nothing is listening -- `mqtt.connect()`
+	//   attaches a no-op listener but a directly constructed `MqttClient`
+	//   has none -- and an application handler may throw too. Either way
+	//   the teardown would be skipped and the connection would stay up with
+	//   the CONNACK unrejected.
+	//
+	// Closing the network connection is safe: the reconnect logic opens a
+	// new one and both stores survive it, so the session is resumed, not
+	// cleared. Only a `refusal` puts the retry behind `reconnectOnConnackError`.
+	const abandon = (err: Error, { refusal }: { refusal: boolean }) => {
+		pump?.discardParsedPackets()
+		// Neither `_cleanUp` nor the `close` handler may arm the retry of a
+		// refusal: it is armed below instead, after the `error`, so that
+		// applications that already set `reconnectOnConnackError` keep seeing
+		// `error`, `offline`, `close` in that order.
+		const retryRefusal = refusal && options.reconnectOnConnackError
+		if (retryRefusal) {
+			client['reconnectSuppressed'] = true
+		} else if (refusal) {
+			client['_stopReconnecting']()
+		}
+		client['_cleanUp'](true)
+		try {
+			client.emit('error', err)
+		} finally {
+			// `reconnectOnConnackError` gates the retry, not the teardown --
+			// which is what its name says. In a `finally` so that an
+			// application `error` handler that throws cannot leave the retry
+			// disarmed for good.
+			if (retryRefusal) {
+				client['reconnectSuppressed'] = false
+				client['_setupReconnect']()
+			}
+		}
+	}
+
 	// [MQTT-3.2.0-2] the server must not send more than one CONNACK per network
 	// connection: re-running `_onConnect` on a live session would reset the
 	// message id state and resend still unacked messages with their original ids.
@@ -64,32 +114,7 @@ const handleConnack = (
 			'Protocol error: duplicate CONNACK on the same network connection',
 			PROTOCOL_ERROR,
 		)
-		// Drop the rest of the chunk, then tear down, then emit. The order is
-		// load-bearing on every step:
-		//
-		// - `_write` parses a whole TCP chunk into the pump's queue before the
-		//   first packet is handled, so the queue still holds packets from a
-		//   broker we just declared in violation. `handlers/index.ts` calls the
-		//   pump callback once this handler returns, so without the discard the
-		//   attacker's `[CONNACK][CONNACK][PUBLISH]` chunk still delivers its
-		//   PUBLISHes: `message` events after `close`, `incomingStore` entries
-		//   nothing will ever ack, and PUBACK/PUBREC writes to a destroyed
-		//   stream. Discarding first is also what keeps the closure we empty
-		//   the one we are abandoning -- `_cleanUp` runs user callbacks that
-		//   can re-enter `connect()`, which replaces the client's current pump.
-		// - `_cleanUp` runs before the `emit`. `emit('error')` throws
-		//   synchronously when nothing is listening -- `mqtt.connect()`
-		//   attaches a no-op listener but a directly constructed `MqttClient`
-		//   has none -- and an application handler may throw too. Either way
-		//   the teardown would be skipped and the connection would stay up with
-		//   the duplicate CONNACK unrejected.
-		//
-		// Closing the network connection is safe: the reconnect logic opens a
-		// new one and both stores survive it, so the session is resumed, not
-		// cleared.
-		pump?.discardParsedPackets()
-		client['_cleanUp'](true)
-		client.emit('error', err)
+		abandon(err, { refusal: false })
 		return
 	}
 	client['connackReceived'] = true
@@ -104,14 +129,7 @@ const handleConnack = (
 			propertyError.message,
 			rc,
 		)
-		// same order as the duplicate CONNACK above
-		pump?.discardParsedPackets()
-		// a refusal keeps its `reconnectOnConnackError` gate, as below
-		if (rc > 0 && !options.reconnectOnConnackError) {
-			client['_stopReconnecting']()
-		}
-		client['_cleanUp'](true)
-		client.emit('error', propertyError)
+		abandon(propertyError, { refusal: rc > 0 })
 		return
 	}
 
@@ -128,13 +146,10 @@ const handleConnack = (
 				// topicAliasMaximum as a uint16. Without the teardown the
 				// client would wedge here for good -- the connack timer is
 				// already cleared and `connackReceived` latched, so no later
-				// CONNACK and no timeout can move it on. Discard and tear down
-				// first, for the same reasons as the duplicate CONNACK above.
-				pump?.discardParsedPackets()
-				client['_cleanUp'](true)
-				client.emit(
-					'error',
+				// CONNACK and no timeout can move it on.
+				abandon(
 					new Error('topicAliasMaximum from broker is out of range'),
+					{ refusal: false },
 				)
 				return
 			}
@@ -165,29 +180,7 @@ const handleConnack = (
 		// and no reconnect armed, while the broker kept streaming: its
 		// PUBLISHes were delivered as `message` events to an application that
 		// had just been told "Connection refused".
-		pump?.discardParsedPackets()
-		// Neither `_cleanUp` nor the `close` handler may arm the retry here:
-		// it is armed below instead, after the `error`, so that applications
-		// that already set `reconnectOnConnackError` keep seeing `error`,
-		// `offline`, `close` in that order.
-		if (options.reconnectOnConnackError) {
-			client['reconnectSuppressed'] = true
-		} else {
-			client['_stopReconnecting']()
-		}
-		client['_cleanUp'](true)
-		try {
-			client.emit('error', err)
-		} finally {
-			// `reconnectOnConnackError` gates the retry, not the teardown --
-			// which is what its name says. In a `finally` so that an
-			// application `error` handler that throws cannot leave the retry
-			// disarmed for good.
-			if (options.reconnectOnConnackError) {
-				client['reconnectSuppressed'] = false
-				client['_setupReconnect']()
-			}
-		}
+		abandon(err, { refusal: true })
 	}
 }
 
