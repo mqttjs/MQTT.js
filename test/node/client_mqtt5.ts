@@ -656,6 +656,215 @@ describe('MQTT 5.0', () => {
 	)
 
 	it(
+		'should refuse unregistered topic aliases and send nothing',
+		{ timeout: 15000 },
+		async function _test(t) {
+			const received: string[] = []
+			let notifySentinelReceived: () => void
+			const sentinelReceived = new Promise<void>((resolve) => {
+				notifySentinelReceived = resolve
+			})
+			const server2 = new MqttServer((serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.connack({
+						reasonCode: 0,
+						properties: { topicAliasMaximum: 3 },
+					})
+				})
+				serverClient.on('publish', (packet) => {
+					received.push(packet.topic.toString())
+					if (packet.topic.toString() === 'after') {
+						notifySentinelReceived()
+					}
+				})
+			})
+			await new Promise<void>((resolve) => {
+				server2.listen(0, resolve)
+			})
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: (server2.address() as AddressInfo).port,
+				protocolVersion: 5,
+				reconnectPeriod: 0,
+			})
+			t.after(async () => {
+				await client.endAsync(true)
+				await new Promise<void>((resolve) => {
+					server2.close(() => resolve())
+				})
+			})
+			const sent: string[] = []
+			client.on('packetsend', (packet) => {
+				if (packet.cmd === 'publish') {
+					sent.push(packet.topic.toString())
+				}
+			})
+			await new Promise<void>((resolve) => {
+				client.once('connect', resolve)
+			})
+
+			// A registered alias must still register and then work without a topic.
+			await client.publishAsync('registered', 'register', {
+				properties: { topicAlias: 1 },
+			})
+			await client.publishAsync('', 'registered alias', {
+				properties: { topicAlias: 1 },
+			})
+
+			const callbackError = await new Promise<Error | undefined>(
+				(resolve) => {
+					client.publish(
+						'',
+						'unknown alias callback',
+						{ properties: { topicAlias: 2 } },
+						(error) => resolve(error),
+					)
+				},
+			)
+			const asyncError = await client
+				.publishAsync('', 'unknown alias async', {
+					properties: { topicAlias: 3 },
+				})
+				.then(
+					() => undefined,
+					(error: Error) => error,
+				)
+			const qos1Error = await client
+				.publishAsync('', 'unknown alias qos 1', {
+					qos: 1,
+					properties: { topicAlias: 2 },
+				})
+				.then(
+					() => undefined,
+					(error: Error) => error,
+				)
+			// Empty topics enforce the same broker-maximum range as nonempty topics.
+			const aboveMaximumError = await client
+				.publishAsync('', 'above maximum', {
+					properties: { topicAlias: 4 },
+				})
+				.then(
+					() => undefined,
+					(error: Error) => error,
+				)
+
+			// Waiting for a later valid packet makes absence from the broker's
+			// received list deterministic rather than dependent on a timer.
+			await client.publishAsync('after', 'valid publish')
+			await sentinelReceived
+
+			for (const error of [callbackError, asyncError, qos1Error]) {
+				assert.instanceOf(error, Error)
+				assert.strictEqual(error?.message, 'Unregistered Topic Alias')
+			}
+			assert.strictEqual(
+				aboveMaximumError?.message,
+				'Sending Topic Alias out of range',
+			)
+			assert.deepStrictEqual(sent, ['registered', '', 'after'])
+			assert.deepStrictEqual(received, ['registered', '', 'after'])
+		},
+	)
+
+	it(
+		'should refuse unknown QoS 0 topic aliases offline and after reconnect',
+		{ timeout: 15000 },
+		async function _test(t) {
+			let connections = 0
+			const received: string[] = []
+			let notifySentinelReceived: () => void
+			const sentinelReceived = new Promise<void>((resolve) => {
+				notifySentinelReceived = resolve
+			})
+			const server2 = new MqttServer((serverClient) => {
+				connections++
+				const connection = connections
+				serverClient.on('connect', () => {
+					serverClient.connack({
+						reasonCode: 0,
+						sessionPresent: false,
+						properties: { topicAliasMaximum: 2 },
+					})
+				})
+				serverClient.on('publish', (packet) => {
+					received.push(packet.topic.toString())
+					if (
+						packet.topic.toString() === 'registered' &&
+						connection === 1
+					) {
+						setImmediate(() => serverClient.stream.destroy())
+					} else if (packet.topic.toString() === 'after') {
+						notifySentinelReceived()
+					}
+				})
+			})
+			await new Promise<void>((resolve) => {
+				server2.listen(0, resolve)
+			})
+			const client = mqtt.connect({
+				host: 'localhost',
+				port: (server2.address() as AddressInfo).port,
+				protocolVersion: 5,
+				reconnectPeriod: 10,
+			})
+			t.after(async () => {
+				await client.endAsync(true)
+				await new Promise<void>((resolve) => {
+					server2.close(() => resolve())
+				})
+			})
+			const sent: string[] = []
+			client.on('packetsend', (packet) => {
+				if (packet.cmd === 'publish') {
+					sent.push(packet.topic.toString())
+				}
+			})
+			await new Promise<void>((resolve) => {
+				client.once('connect', resolve)
+			})
+			const closed = new Promise<void>((resolve) => {
+				client.once('close', resolve)
+			})
+			const reconnected = new Promise<void>((resolve) => {
+				client.once('connect', resolve)
+			})
+			await client.publishAsync('registered', 'register', {
+				properties: { topicAlias: 1 },
+			})
+			await closed
+
+			const offlineError = await new Promise<Error | undefined>(
+				(resolve) => {
+					client.publish(
+						'',
+						'offline unknown alias',
+						{ properties: { topicAlias: 2 } },
+						(error) => resolve(error),
+					)
+				},
+			)
+			await reconnected
+			const reconnectError = await client
+				.publishAsync('', 'alias from previous connection', {
+					properties: { topicAlias: 1 },
+				})
+				.then(
+					() => undefined,
+					(error: Error) => error,
+				)
+			await client.publishAsync('after', 'valid publish')
+			await sentinelReceived
+
+			for (const error of [offlineError, reconnectError]) {
+				assert.instanceOf(error, Error)
+				assert.strictEqual(error?.message, 'Unregistered Topic Alias')
+			}
+			assert.deepStrictEqual(sent, ['registered', 'after'])
+			assert.deepStrictEqual(received, ['registered', 'after'])
+		},
+	)
+
+	it(
 		'should error cb call if PUBLISH topicAlias is 0 on topicAlias disabled by broker',
 		{
 			timeout: 15000,
@@ -724,16 +933,27 @@ describe('MQTT 5.0', () => {
 					'test1',
 					'Message',
 					{ properties: { topicAlias: 1 } },
-					(error) => {
+					(error1) => {
 						assert.strictEqual(
-							error.message,
+							error1.message,
 							'Sending Topic Alias out of range',
 						)
-						client.end(true, (err1) => {
-							server2.close((err2) => {
-								done(err1 || err2)
-							})
-						})
+						client.publish(
+							'',
+							'Message',
+							{ properties: { topicAlias: 1 } },
+							(error2) => {
+								assert.strictEqual(
+									error2.message,
+									'Sending Topic Alias out of range',
+								)
+								client.end(true, (err1) => {
+									server2.close((err2) => {
+										done(err1 || err2)
+									})
+								})
+							},
+						)
 					},
 				)
 			})

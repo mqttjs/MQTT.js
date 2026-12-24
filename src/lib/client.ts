@@ -2747,6 +2747,14 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 									'Sending Topic Alias out of range',
 								)
 							}
+						} else if (alias > this.topicAliasSend.max) {
+							return new Error('Sending Topic Alias out of range')
+						} else if (
+							typeof this.topicAliasSend.getTopicByAlias(
+								alias,
+							) === 'undefined'
+						) {
+							return new Error('Unregistered Topic Alias')
 						}
 					} else if (topic.length !== 0) {
 						if (this.options.autoAssignTopicAlias) {
