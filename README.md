@@ -385,7 +385,9 @@ is ignored.
 
 You can also specify a `servers` options with content: `[{ host:
 'localhost', port: 1883 }, ... ]`, in that case that array is iterated
-at every connect.
+at every connect. Each entry can also set `protocol` and its own `path`
+(used by `ws`, `wss`, `wx`, `wxs` and unix sockets); an entry without a `path`
+uses the one from the URL or options.
 
 For all MQTT-related options, see the [Client](#client)
 constructor.
@@ -429,7 +431,7 @@ The arguments are:
 - `options` is the client connection options (see: the [connect packet](https://github.com/mcollina/mqtt-packet#connect)). Defaults:
   - `wsOptions`: is the WebSocket connection options. Default is `{}`.
     It's specific for WebSockets. For possible options have a look at: <https://github.com/websockets/ws/blob/master/doc/ws.md>.
-  - `keepalive`: `60` seconds, set to `0` to disable
+  - `keepalive`: `60` seconds, set to `0` to disable (see [`client.keepalive`](#keepalive) for the MQTT 5 broker override)
   - `reschedulePings`: reschedule ping messages after sending packets (default `true`)
   - `clientId`: `'mqttjs_' + Math.random().toString(16).substr(2, 8)`
   - `protocolId`: `'MQTT'`
@@ -652,6 +654,12 @@ Publish a message to a topic
   after `end()` gets a `client disconnected` error until `connect()` or
   `reconnect()` runs, unless the outgoing store is a `Store({ clean: false })`
   or a custom store.
+  If a graceful `end()` (not `end(true)`) closes the client before a QoS 1 or 2
+  message is acknowledged, the callback gets `client disconnected before the
+  message was acknowledged`. The message is kept only by an `outgoingStore`
+  created with `clean: false`: when that store is passed back to `reconnect()`
+  on a resumed session, it is sent again, so do not publish it again yourself.
+  With the default store the message is dropped.
 
 <a name="publish-async"></a>
 
@@ -675,7 +683,7 @@ Subscribe to a topic or topics
   MQTT `topic` wildcard characters are supported (`+` - for single level and `#` - for multi level)
 - `options` is the options to subscribe with, including:
   - `qos` QoS subscription level, default 0
-  - `nl` No Local MQTT 5.0 flag (If the value is true, Application Messages MUST NOT be forwarded to a connection with a ClientID equal to the ClientID of the publishing connection)
+  - `nl` No Local MQTT 5.0 flag (If the value is true, Application Messages MUST NOT be forwarded to a connection with a ClientID equal to the ClientID of the publishing connection). MQTT 5.0 rejects this flag on shared subscriptions (filters beginning with `$share/`).
   - `rap` Retain as Published MQTT 5.0 flag (If true, Application Messages forwarded using this subscription keep the RETAIN flag they were published with. If false, Application Messages forwarded using this subscription have the RETAIN flag set to 0.)
   - `rh` Retain Handling MQTT 5.0 (This option specifies whether retained messages are sent when the subscription is established.)
   - `properties`: `object`
@@ -724,7 +732,13 @@ Close the client, accepts the following options:
 
 - `force`: passing it to true will close the client right away, without
   waiting for the in-flight messages to be acked. This parameter is
-  optional.
+  optional. Without it, `end()` waits for the acks only while connected and
+  stops waiting when the connection closes; unacked QoS 1 and 2 publishes
+  then fail as described in [`publish`](#publish). With it, their callbacks
+  stay pending: they complete only if an `outgoingStore` created with
+  `clean: false` is passed to `reconnect({ outgoingStore })` and the resent
+  messages are acknowledged. With `reconnectPeriod: 0` and `clean: true` they
+  fail with `Connection closed`; otherwise they never settle.
 - `options`: options of disconnect.
   - `reasonCode`: Disconnect Reason Code `number`
   - `properties`: `object`
@@ -733,7 +747,10 @@ Close the client, accepts the following options:
     - `userProperties`: The User Property is allowed to appear multiple times to represent multiple name, value pairs `object`,
     - `serverReference`: String which can be used by the Client to identify another Server to use `string`
 - `callback`: will be called when the client is closed. This parameter is
-  optional.
+  optional. If the client is connected and a string in `properties` is over
+  65535 bytes, the DISCONNECT is refused: `callback` gets an error (without a
+  `callback`, `error` is emitted) and the client stays open. `end(true)` closes
+  it regardless.
 
 <a name="end-async"></a>
 
@@ -794,9 +811,11 @@ broker sent in the CONNACK that opened the current connection when there is one,
 the configured `keepalive` option otherwise, so while the client is not connected
 it is always the configured value.
 
-Three cases make the broker value irrelevant:
+The broker value is used even with `keepalive: 0` (MQTT-3.2.2-21): the broker
+closes a connection that stays silent for one and a half times that value.
 
-- `keepalive: 0` disables keepalive, and a broker cannot turn it back on.
+Two cases make the broker value irrelevant:
+
 - a `Server Keep Alive` of `0` is the broker declining to set one, so the
   configured `keepalive` stays in use.
 - a refused CONNACK opens no connection to keep alive, so its `Server Keep Alive`

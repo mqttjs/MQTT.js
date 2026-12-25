@@ -5,6 +5,7 @@ import { assert } from 'chai'
 import sinon from 'sinon'
 import fs from 'fs'
 import { once } from 'events'
+import { Readable } from 'stream'
 import levelStore from 'mqtt-level-store'
 import {
 	generate,
@@ -18,6 +19,7 @@ import { type DoneCallback, ErrorWithReasonCode } from 'src/lib/shared'
 import { fail } from 'assert'
 import { describe, it, beforeEach, afterEach, after } from 'node:test'
 import type Connection from 'mqtt-connection'
+import type { AddressInfo } from 'net'
 import Store from '../../src/lib/store'
 import serverBuilderFn from './server_helpers_for_client_tests'
 import handlePubrel from '../../src/lib/handlers/pubrel'
@@ -1364,6 +1366,27 @@ export default function abstractTest(server, config, ports) {
 				})
 			})
 		})
+
+		it('should return an error (via callbacks) and send no SUBSCRIBE for an empty topic filter', function _test(t, done) {
+			// [MQTT-4.7.3-1]: a topic filter is at least one character long
+			const { check, finish } = guardDone(done)
+			const client = connect()
+			let sent = false
+			client.on('packetsend', (packet) => {
+				if (packet.cmd === 'subscribe') sent = true
+			})
+			client.once('connect', () => {
+				client.subscribe(['valid', ''], (subErr) => {
+					check(() => {
+						assert.instanceOf(subErr, Error)
+						assert.strictEqual(subErr.message, "Invalid topic ''")
+						assert.isFalse(sent, 'a SUBSCRIBE was sent')
+						assert.notProperty(client['_resubscribeTopics'], '')
+					})
+					client.end(true, (endErr) => finish(endErr))
+				})
+			})
+		})
 	})
 
 	describe('offline messages', () => {
@@ -1560,6 +1583,102 @@ export default function abstractTest(server, config, ports) {
 			})
 		})
 
+		/** A Store whose stream answers each read on a later tick, like one backed by a database. */
+		const asyncOutgoingStore = (packets: any[]) => {
+			const store = new Store({ clean: false })
+			packets.forEach((packet) => store.put(packet, () => {}))
+			store.createStream = () => {
+				let i = 0
+				return new Readable({
+					objectMode: true,
+					read() {
+						setImmediate(() => {
+							this.push(i < packets.length ? packets[i++] : null)
+						})
+					},
+				}) as any
+			}
+			return store
+		}
+
+		/** Connects with `outgoingStore`, sends `new` and subscribes right after CONNACK, records what the server gets. */
+		const sendAfterConnack = (
+			outgoingStore: Store,
+			expected: string[],
+			done: DoneCallback,
+		) => {
+			const { check, finish, deadline } = guardDone(done)
+			const received: string[] = []
+			const server2 = serverBuilder(config.protocol, (serverClient) => {
+				serverClient.on('connect', () => {
+					serverClient.connack(resumedConnack(2))
+				})
+				serverClient.on('publish', (packet) => {
+					serverClient.puback({ messageId: packet.messageId })
+					received.push(`publish ${packet.payload.toString()}`)
+				})
+				serverClient.on('subscribe', (packet) => {
+					serverClient.suback({
+						messageId: packet.messageId,
+						granted: [0],
+					})
+					received.push('subscribe')
+				})
+			})
+
+			server2.listen(ports.PORTAND114, () => {
+				const client = connect({
+					port: ports.PORTAND114,
+					host: 'localhost',
+					clean: false,
+					clientId: 'cid1',
+					reconnectPeriod: 0,
+					outgoingStore,
+				})
+				client.on('packetreceive', (packet) => {
+					if (packet.cmd === 'connack') {
+						setImmediate(() => {
+							client.publish('test', 'new', { qos: 1 })
+							client.subscribe('test', () => {
+								client.end(false, (err) => {
+									check(() => {
+										assert.deepEqual(received, expected)
+									})
+									finish(err)
+								})
+							})
+						})
+					}
+				})
+				deadline(5000, `server got only ${received}`)
+			})
+		}
+
+		it('should not let new packets overtake the replay of an asynchronous outgoing store', function _test(t, done) {
+			const old = {
+				cmd: 'publish',
+				topic: 'test',
+				payload: Buffer.from('old'),
+				qos: 1,
+				retain: false,
+				dup: true,
+				messageId: 1,
+			}
+			sendAfterConnack(
+				asyncOutgoingStore([old]),
+				['publish old', 'publish new', 'subscribe'],
+				done,
+			)
+		})
+
+		it('should release new packets once an empty asynchronous outgoing store ends', function _test(t, done) {
+			sendAfterConnack(
+				asyncOutgoingStore([]),
+				['publish new', 'subscribe'],
+				done,
+			)
+		})
+
 		it('should call cb if an outgoing QoS 0 message is not sent', function _test(t, done) {
 			const client = connect({ queueQoSZero: false })
 			let called = false
@@ -1610,9 +1729,223 @@ export default function abstractTest(server, config, ports) {
 
 		it('does not wait acks when force-closing', function _test(t, done) {
 			// non-running broker
-			const client = connect('mqtt://localhost:8993')
+			const client = connect({ port: 8993 })
 			client.publish('test', 'test', { qos: 1 })
 			client.end(true, done)
+		})
+
+		it('settles a subscribe made after the connection closed', function _test(t, done) {
+			// non-running broker
+			const client = connect({
+				host: 'localhost',
+				port: 8993,
+				reconnectPeriod: 0,
+			})
+			client.once('close', () => {
+				client.subscribe('test', (err) => {
+					assert.propertyVal(err, 'message', 'Connection closed')
+					done()
+				})
+				client.end()
+			})
+		})
+
+		it('removes its close listener once the acks arrive', function _test(t, done) {
+			const client = connect()
+
+			client.once('connect', () => {
+				const closeListeners = client.listenerCount('close')
+				client.publish('test', 'test', { qos: 1 })
+				client.end((err) => {
+					assert.ifError(err)
+					assert.equal(client.listenerCount('close'), closeListeners)
+					done()
+				})
+			})
+		})
+
+		const endWithoutAckCases = [
+			{
+				name: 'when ended before the connack',
+				onConnect: (serverClient, end) => end(),
+			},
+			{
+				name: 'once the connection closes',
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
+				onPublish: (serverClient, end) => {
+					end()
+					serverClient.destroy()
+				},
+			},
+			{
+				name: 'when ended while offline',
+				onConnect: (serverClient) =>
+					serverClient.connack(resumedConnack(1)),
+				onPublish: (serverClient, end, client) => {
+					client.once('offline', end)
+					serverClient.destroy()
+				},
+				reconnectPeriod: 1000,
+			},
+		]
+		for (const {
+			name,
+			onConnect,
+			onPublish,
+			reconnectPeriod = 0,
+		} of endWithoutAckCases) {
+			it(`does not wait for acks ${name}`, function _test(t, done) {
+				const { check, finish, deadline } = guardDone(done)
+				const outgoingStore = new Store({ clean: false })
+				const publishCallback = sinon.spy()
+				let client: mqtt.MqttClient | null = null
+				let publishAsyncError: Error | undefined
+				let messageIds: number[]
+				const end = () => {
+					client.endAsync().then(() => {
+						check(() => {
+							assert.equal(
+								publishCallback.callCount,
+								1,
+								'QoS 1 callback count after shutdown',
+							)
+							assert.equal(
+								client.listenerCount('outgoingEmpty'),
+								0,
+								'end() left its outgoingEmpty listener behind',
+							)
+							assert.notOk(
+								client['reconnectTimer'],
+								'end() left a reconnect timer running',
+							)
+							assert.propertyVal(
+								publishCallback.firstCall.args[0],
+								'message',
+								'client disconnected before the message was acknowledged',
+							)
+							assert.propertyVal(
+								publishAsyncError,
+								'message',
+								'client disconnected before the message was acknowledged',
+							)
+							for (const messageId of messageIds) {
+								outgoingStore.get(
+									{ messageId },
+									(err, packet) => {
+										assert.isNull(err)
+										assert.equal(
+											packet.messageId,
+											messageId,
+										)
+									},
+								)
+							}
+						})
+						finish()
+					}, finish)
+				}
+
+				const server2 = serverBuilder(
+					config.protocol,
+					(serverClient) => {
+						serverClient.on('connect', () =>
+							onConnect(serverClient, end),
+						)
+						// never acks the publish
+						serverClient.once('publish', () =>
+							onPublish?.(serverClient, end, client),
+						)
+					},
+				)
+
+				server2.listen(0, () => {
+					client = connect({
+						host: 'localhost',
+						port: (server2.address() as AddressInfo).port,
+						reconnectPeriod,
+						outgoingStore,
+					})
+					client.publish('test', 'test', { qos: 1 }, publishCallback)
+					const qos1MessageId = client.getLastMessageId()
+					client
+						.publishAsync('test', 'test', { qos: 2 })
+						.catch((err) => {
+							publishAsyncError = err
+						})
+					messageIds = [qos1MessageId, client.getLastMessageId()]
+					deadline(3000, 'end() is still waiting for an ack')
+				})
+			})
+		}
+
+		it('replays an unacknowledged PUBREL without calling the publish callback again', function _test(t, done) {
+			const { check, deadline, finish } = guardDone(done)
+			const outgoingStore = new Store({ clean: false })
+			const publishCallback = sinon.spy()
+			let client: mqtt.MqttClient
+			let connections = 0
+			let messageId: number
+			let replayed = false
+
+			const server2 = serverBuilder(config.protocol, (serverClient) => {
+				const connection = ++connections
+				serverClient.once('connect', () => {
+					serverClient.connack(resumedConnack(connection))
+				})
+				serverClient.on('publish', (packet) => {
+					check(() => assert.equal(connection, 1))
+					messageId = packet.messageId
+					serverClient.pubrec({ messageId })
+				})
+				serverClient.on('pubrel', (packet) => {
+					if (connection === 1) {
+						client.end((err) => {
+							check(() => {
+								assert.ifError(err)
+								assert.isTrue(publishCallback.calledOnce)
+								assert.propertyVal(
+									publishCallback.firstCall.args[0],
+									'message',
+									'client disconnected before the message was acknowledged',
+								)
+							})
+							client.once('connect', () => {
+								check(() => {
+									assert.isTrue(replayed)
+									assert.isTrue(publishCallback.calledOnce)
+								})
+								finish()
+							})
+							client.reconnect({ outgoingStore })
+						})
+						serverClient.destroy()
+						return
+					}
+
+					check(() => assert.equal(packet.messageId, messageId))
+					replayed = true
+					serverClient.pubcomp({ messageId: packet.messageId })
+				})
+			})
+
+			deadline(
+				3000,
+				'the resumed session did not finish the QoS 2 handshake',
+			)
+			server2.listen(0, () => {
+				client = connect({
+					host: 'localhost',
+					port: (server2.address() as AddressInfo).port,
+					clean: false,
+					clientId: 'resume-after-end',
+					reconnectPeriod: 0,
+					outgoingStore,
+				})
+				client.once('connect', () => {
+					client.publish('test', 'test', { qos: 2 }, publishCallback)
+				})
+			})
 		})
 
 		it('should call cb if store.put fails', function _test(t, done) {
@@ -1629,6 +1962,23 @@ export default function abstractTest(server, config, ports) {
 				if (err) {
 					client.end(true, done)
 				}
+			})
+		})
+
+		it('calls back once when store.put fails and end() follows', function _test(t, done) {
+			const store = new Store()
+			store.put = (packet, cb) => {
+				process.nextTick(cb, new Error('oops there is an error'))
+				return store
+			}
+			const client = connect({ outgoingStore: store })
+			const publishCallback = sinon.spy()
+			client.publish('test', 'test', { qos: 1 }, (err) => {
+				publishCallback(err)
+				client.end(() => {
+					assert.isTrue(publishCallback.calledOnce)
+					done()
+				})
 			})
 		})
 	})
@@ -1831,6 +2181,93 @@ export default function abstractTest(server, config, ports) {
 					})
 				})
 			})
+		})
+
+		it('should return an error (via callback) and send nothing for a topic with a wildcard', function _test(t, done) {
+			const { check, finish } = guardDone(done)
+			const client = connect()
+			const opts: IClientPublishOptions = { qos: 1 }
+
+			client.on('packetsend', (packet) => {
+				check(() => {
+					assert.notStrictEqual(
+						packet.cmd,
+						'publish',
+						'a PUBLISH with a wildcard in its topic was sent',
+					)
+				})
+			})
+
+			client.once('connect', () => {
+				// Without a callback it is dropped as well
+				client.publish('a/+/b', 'b', opts)
+				client.publish('a/+', 'b', opts, (err1) => {
+					client.publish('a/#', 'b', opts, (err2) => {
+						check(() => {
+							const refused =
+								'Publish refused: Topic Name must not contain wildcard characters'
+							assert.strictEqual(err1?.message, refused)
+							assert.strictEqual(err2?.message, refused)
+							assert.isEmpty(client.outgoing)
+						})
+						client.end((err) => finish(err))
+					})
+				})
+			})
+		})
+
+		it('should drop a stored publish with a wildcard topic on replay and send the rest', function _test(t, done) {
+			const { check, finish } = guardDone(done)
+			// a store written before publish() refused wildcard topics
+			const outgoingStore = new Store({ clean: false })
+			const stored = ['a/+', 'ok'].map(
+				(topic, i) =>
+					({
+						cmd: 'publish',
+						topic,
+						payload: 'x',
+						qos: 1,
+						dup: false,
+						retain: false,
+						messageId: i + 1,
+					}) as IPublishPacket,
+			)
+			const sent: string[] = []
+			let pending = stored.length
+			const start = () => {
+				const client = connect({
+					clean: false,
+					clientId: 'wildcard-replay',
+					outgoingStore,
+				})
+				client.on('packetsend', (packet) => {
+					if (packet.cmd !== 'publish') return
+					sent.push(packet.topic)
+					// 'ok' is stored last, so sending it ends the replay
+					if (packet.topic !== 'ok') return
+					outgoingStore.get(
+						{ messageId: 1 } as IPublishPacket,
+						(err) => {
+							client.end(true, (endErr) => {
+								check(() => {
+									assert.deepEqual(sent, ['ok'])
+									assert.instanceOf(
+										err,
+										Error,
+										'still stored',
+									)
+								})
+								finish(endErr)
+							})
+						},
+					)
+				})
+			}
+			for (const packet of stored) {
+				outgoingStore.put(packet, () => {
+					if (--pending === 0) start()
+				})
+			}
 		})
 
 		it('should fire a callback (qos 0)', function _test(t, done) {
@@ -2577,11 +3014,49 @@ export default function abstractTest(server, config, ports) {
 		beforeEach(beforeEachExec)
 		after(afterExec)
 
+		it('should return an error (via callbacks) and send no UNSUBSCRIBE for an empty topic filter', function _test(t, done) {
+			// [MQTT-4.7.3-1]: a topic filter is at least one character long
+			const { check, finish } = guardDone(done)
+			const client = connect()
+			let sent = false
+			client.on('packetsend', (packet) => {
+				if (packet.cmd === 'unsubscribe') sent = true
+			})
+			client.once('connect', () => {
+				client.unsubscribe(['valid', ''], (err) => {
+					check(() => {
+						assert.instanceOf(err, Error)
+						assert.strictEqual(err.message, "Invalid topic ''")
+						assert.isFalse(sent, 'an UNSUBSCRIBE was sent')
+					})
+					client.end(true, (endErr) => finish(endErr))
+				})
+			})
+		})
+
 		it('should send an unsubscribe packet (offline)', function _test(t, done) {
 			const client = connect()
 			let received = false
 
 			client.unsubscribe('test', (err) => {
+				assert.ifError(err)
+				assert(received)
+				client.end(done)
+			})
+
+			server.once('client', (serverClient) => {
+				serverClient.once('unsubscribe', (packet) => {
+					assert.include(packet.unsubscriptions, 'test')
+					received = true
+				})
+			})
+		})
+
+		it('should treat null options as no options', function _test(t, done) {
+			const client = connect()
+			let received = false
+
+			client.unsubscribe('test', null, (err) => {
 				assert.ifError(err)
 				assert(received)
 				client.end(done)
