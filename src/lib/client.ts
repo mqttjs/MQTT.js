@@ -670,6 +670,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	/** keep a reference of packets that have been successfully processed from outgoing store  */
 	private _packetIdsDuringStoreProcessing: Record<number, boolean>
 
+	/**
+	 * Message ids of the packets known to be in `outgoingStore`. The CONNACK
+	 * clears the `messageIdProvider` before the replay has registered them
+	 * again, so `_nextId` skips them.
+	 */
+	private _storedMessageIds = new Set<number>()
+
 	private _storeProcessingQueue: {
 		invoke: () => any
 		cbStorePut?: DoneCallback
@@ -1034,7 +1041,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		let id: number | null = null
 		for (let attempt = 0; attempt < 65535; attempt++) {
 			const candidate = this.messageIdProvider.allocate()
-			if (candidate === null || !this.outgoing[candidate]) {
+			if (
+				candidate === null ||
+				(!this.outgoing[candidate] &&
+					!this._storedMessageIds.has(candidate))
+			) {
 				id = candidate
 				break
 			}
@@ -1213,7 +1224,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		if (this.disconnected && !this.reconnecting) {
 			this.incomingStore = this.options.incomingStore || new Store()
-			this.outgoingStore = this.options.outgoingStore || new Store()
+			this._setOutgoingStore(this.options.outgoingStore || new Store())
 			this._incomingQoS2Ids.clear()
 			this.disconnecting = false
 			this.disconnected = false
@@ -2415,7 +2426,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this.options.outgoingStore = null
 			}
 			this.incomingStore = this.options.incomingStore || new Store()
-			this.outgoingStore = this.options.outgoingStore || new Store()
+			this._setOutgoingStore(this.options.outgoingStore || new Store())
 			this._incomingQoS2Ids.clear()
 			this.disconnecting = false
 			this.disconnected = false
@@ -2435,6 +2446,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * PRIVATE METHODS
 	 * =====================
 	 * */
+
+	private _setOutgoingStore(store: IStore) {
+		if (store !== this.outgoingStore) {
+			this._storedMessageIds.clear()
+		}
+		this.outgoingStore = store
+	}
 
 	/**
 	 * Flush all outgoing messages marked as `volatile` in `outgoing` queue. Volatile messages
@@ -2706,6 +2724,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			if (err2) {
 				return cb && cb(err2)
 			}
+			this._storedMessageIds.add(storePacket.messageId)
 			cbStorePut()
 			this._writePacket(packet, cb)
 		})
@@ -2966,6 +2985,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		delete this.outgoing[messageId]
 		// the store may not hold the packet yet: its error is not the one to report
 		this.outgoingStore.del({ messageId }, () => {
+			this._storedMessageIds.delete(messageId)
 			this.messageIdProvider.deallocate(messageId)
 			// async: store replay sends its next publish from this callback
 			setImmediate(() => {
@@ -3140,6 +3160,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					this.messageIdProvider.deallocate(storePacket.messageId)
 					return cb && cb(err)
 				}
+				this._storedMessageIds.add(storePacket.messageId)
 				cbStorePut()
 			})
 		} else if (cb) {
@@ -3425,6 +3446,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					}
 					this._packetIdsDuringStoreProcessing[packet2.messageId] =
 						true
+					// also covers packets stored by an earlier client
+					this._storedMessageIds.add(packet2.messageId)
 					if (this.messageIdProvider.register(packet2.messageId)) {
 						if (neverSent) {
 							this._sendNeverSentPacket(packet2 as IPublishPacket)
@@ -3539,6 +3562,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					err,
 				)
 			}
+			this._storedMessageIds.delete(messageId)
 			if (pending) {
 				pending.cb(
 					new Error(
@@ -3565,6 +3589,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	) {
 		delete this.outgoing[messageId]
 		this.outgoingStore.del({ messageId }, (err, packet) => {
+			this._storedMessageIds.delete(messageId)
 			cb(err, packet)
 			this.messageIdProvider.deallocate(messageId)
 			this._invokeStoreProcessingQueue()
