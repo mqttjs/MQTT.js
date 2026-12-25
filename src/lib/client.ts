@@ -637,6 +637,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			 */
 			cmd: PendingCommand
 			cb: (err: Error, packet?: Packet) => void
+			/**
+			 * Set once the message has been acknowledged or removed and its
+			 * `outgoingStore.del` is still pending. Keeping the entry until
+			 * `del` finishes prevents `_nextId()` from reusing the id
+			 * [MQTT-2.2.1-3] and lets the store replay skip the packet.
+			 */
+			done?: boolean
 		}
 	>
 
@@ -1609,6 +1616,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 						volatile: false,
 						cmd: 'publish',
 						cb: callback || this.noop,
+						done: false,
 					}
 					this.log('MqttClient:publish: packet cmd: %s', packet.cmd)
 					this._sendPacket(packet, undefined, cbStorePut)
@@ -1956,6 +1964,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 						resolve(packet2)
 					},
+					done: false,
 				}
 			})
 			this.log('subscribe :: call _sendPacket')
@@ -2121,6 +2130,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				volatile: true,
 				cmd: 'unsubscribe',
 				cb: callback,
+				done: false,
 			}
 
 			this.log('unsubscribe: call _sendPacket')
@@ -2220,7 +2230,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				// store, which keeps them if it is not clean.
 				const publishCallbacks: PacketCallback[] = []
 				for (const messageId in this.outgoing) {
-					publishCallbacks.push(this.outgoing[messageId].cb)
+					if (!this.outgoing[messageId].done) {
+						publishCallbacks.push(this.outgoing[messageId].cb)
+					}
 					delete this.outgoing[messageId]
 				}
 				this.log(
@@ -2382,7 +2394,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * @example client.removeOutgoingMessage(client.getLastAllocated());
 	 */
 	public removeOutgoingMessage(messageId: number): MqttClient {
-		if (this.outgoing[messageId]) {
+		if (this.outgoing[messageId] && !this.outgoing[messageId].done) {
 			const { cb } = this.outgoing[messageId]
 			this._removeOutgoingAndStoreMessage(messageId, () => {
 				cb(new Error('Message removed'))
@@ -2448,6 +2460,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			Object.keys(this.outgoing).forEach((messageId) => {
 				if (
 					this.outgoing[messageId].volatile &&
+					!this.outgoing[messageId].done &&
 					typeof this.outgoing[messageId].cb === 'function'
 				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
@@ -2464,7 +2477,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (this.outgoing) {
 			this.log('_flush: queue exists? %b', !!this.outgoing)
 			Object.keys(this.outgoing).forEach((messageId) => {
-				if (typeof this.outgoing[messageId].cb === 'function') {
+				if (
+					!this.outgoing[messageId].done &&
+					typeof this.outgoing[messageId].cb === 'function'
+				) {
 					this.outgoing[messageId].cb(new Error('Connection closed'))
 					// This is suspicious.  Why do we only delete this if we have a callback?
 					// If this is by-design, then adding no as callback would cause this to get deleted unintentionally.
@@ -3395,6 +3411,15 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
+				// Already acknowledged (or removed); its store `del` is still
+				// pending, so do not replay it or discard it as a lost session.
+				if (this.outgoing[packet2.messageId]?.done) {
+					this._packetIdsDuringStoreProcessing[packet2.messageId] =
+						true
+					nextTick(storeDeliver)
+					return
+				}
+
 				// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
 				// it is not session state; a stored PUBREL was always sent.
 				const neverSent = packet2.cmd === 'publish' && !packet2.dup
@@ -3422,6 +3447,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 							storeDeliver()
 						},
+						done: false,
 					}
 					this._packetIdsDuringStoreProcessing[packet2.messageId] =
 						true
@@ -3563,11 +3589,26 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		messageId: number,
 		cb: PacketCallback,
 	) {
-		delete this.outgoing[messageId]
+		const entry = this.outgoing[messageId]
+		if (entry) {
+			entry.done = true
+		}
 		this.outgoingStore.del({ messageId }, (err, packet) => {
+			if (!entry || this.outgoing[messageId] === entry) {
+				delete this.outgoing[messageId]
+			}
 			cb(err, packet)
-			this.messageIdProvider.deallocate(messageId)
+			if (!this.outgoing[messageId]) {
+				this.messageIdProvider.deallocate(messageId)
+			}
 			this._invokeStoreProcessingQueue()
+			if (
+				this.disconnecting &&
+				!this.disconnected &&
+				Object.keys(this.outgoing).length === 0
+			) {
+				this.emit('outgoingEmpty')
+			}
 		})
 	}
 }
