@@ -1212,11 +1212,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._serverProperties = undefined
 
 		if (this.disconnected && !this.reconnecting) {
-			this.incomingStore = this.options.incomingStore || new Store()
-			this.outgoingStore = this.options.outgoingStore || new Store()
-			this._incomingQoS2Ids.clear()
-			this.disconnecting = false
-			this.disconnected = false
+			this._openStores()
 		}
 
 		this.log(
@@ -1573,6 +1569,18 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		const { qos, retain, dup, properties, cbStorePut } = opts
 
 		if (this._checkDisconnecting(callback)) {
+			return this
+		}
+
+		if (
+			(qos === 1 || qos === 2) &&
+			this.outgoingStore instanceof Store &&
+			this.outgoingStore.closed
+		) {
+			// end() emptied a built-in clean store; connect() reopens it.
+			// A custom IStore decides what its own close() means.
+			this.log('publish :: outgoingStore closed by end()')
+			this._refuse(callback, 'client disconnected')
 			return this
 		}
 
@@ -2309,6 +2317,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		this._clearReconnect()
+		// end() cancels a pending reconnect, so a later connect() reopens the stores
+		this.reconnecting = false
 
 		this.disconnecting = true
 
@@ -2414,11 +2424,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this.options.incomingStore = null
 				this.options.outgoingStore = null
 			}
-			this.incomingStore = this.options.incomingStore || new Store()
-			this.outgoingStore = this.options.outgoingStore || new Store()
-			this._incomingQoS2Ids.clear()
-			this.disconnecting = false
-			this.disconnected = false
+			this._openStores()
 			this._deferredReconnect = null
 			this._reconnect()
 		}
@@ -2435,6 +2441,23 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * PRIVATE METHODS
 	 * =====================
 	 * */
+
+	/** Undoes end(): takes the stores from options or new ones, and clears the end() flags */
+	private _openStores() {
+		const { incomingStore, outgoingStore } = this.options
+		// end() emptied a clean Store passed in options: reuse it
+		if (incomingStore instanceof Store) {
+			incomingStore.open()
+		}
+		if (outgoingStore instanceof Store) {
+			outgoingStore.open()
+		}
+		this.incomingStore = incomingStore || new Store()
+		this.outgoingStore = outgoingStore || new Store()
+		this._incomingQoS2Ids.clear()
+		this.disconnecting = false
+		this.disconnected = false
+	}
 
 	/**
 	 * Flush all outgoing messages marked as `volatile` in `outgoing` queue. Volatile messages
@@ -2507,13 +2530,20 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	private _checkDisconnecting(callback?: GenericCallback<any>) {
 		if (this.disconnecting) {
-			if (callback && callback !== this.noop) {
-				callback(new Error('client disconnecting'))
-			} else {
-				this.emit('error', new Error('client disconnecting'))
-			}
+			this._refuse(callback, 'client disconnecting')
 		}
 		return this.disconnecting
+	}
+
+	private _refuse(
+		callback: GenericCallback<any> | undefined,
+		message: string,
+	) {
+		if (callback && callback !== this.noop) {
+			callback(new Error(message))
+		} else {
+			this.emit('error', new Error(message))
+		}
 	}
 
 	/**

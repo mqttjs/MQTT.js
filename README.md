@@ -650,6 +650,10 @@ Publish a message to a topic
   - `cbStorePut` - `function ()`, fired when message is put into `outgoingStore` if QoS is `1` or `2`.
 - `callback` - `function (err, packet)`, fired when the QoS handling completes,
   or at the next tick if QoS 0. An error occurs if client is disconnecting.
+  With `reconnectPeriod: 0` or `manualConnect`, a QoS 1 or 2 message published
+  after `end()` gets a `client disconnected` error until `connect()` or
+  `reconnect()` runs, unless the outgoing store is a `Store({ clean: false })`
+  or a custom store.
   If a graceful `end()` (not `end(true)`) closes the client before a QoS 1 or 2
   message is acknowledged, the callback gets `client disconnected before the
   message was acknowledged`. The message is kept only by an `outgoingStore`
