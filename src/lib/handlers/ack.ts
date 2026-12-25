@@ -75,7 +75,7 @@ const handleAck: PacketHandler = (client, packet) => {
 	const type = packet.cmd
 	let response = null
 	const pending = client.outgoing[messageId]
-	const cb = pending ? pending.cb : null
+	const cb = pending && !pending.done ? pending.cb : null
 	let err = null
 
 	// Checking `!cb` happens to work, but it's not technically "correct".
@@ -149,7 +149,7 @@ const handleAck: PacketHandler = (client, packet) => {
 				client['_removeOutgoingAndStoreMessage'](messageId, cb)
 			}
 
-			break
+			return
 		}
 		case 'pubrec': {
 			response = {
@@ -170,7 +170,7 @@ const handleAck: PacketHandler = (client, packet) => {
 			} else {
 				client['_sendPacket'](response)
 			}
-			break
+			return
 		}
 		case 'suback': {
 			delete client.outgoing[messageId]
@@ -218,7 +218,11 @@ const handleAck: PacketHandler = (client, packet) => {
 			client.emit('error', new Error('unrecognized packet type'))
 	}
 
-	if (client.disconnecting && Object.keys(client.outgoing).length === 0) {
+	if (
+		client.disconnecting &&
+		!client.disconnected &&
+		Object.keys(client.outgoing).length === 0
+	) {
 		client.emit('outgoingEmpty')
 	}
 }
