@@ -20,11 +20,16 @@ export default function start(args: string[]) {
 			'key',
 			'cert',
 			'ca',
+			'topic',
 			'clientId',
 			'i',
 			'id',
+			'will-topic',
+			'will-message',
+			// positional argument: topic
+			'_',
 		],
-		boolean: ['stdin', 'help', 'clean', 'insecure'],
+		boolean: ['stdin', 'help', 'clean', 'insecure', 'will-retain'],
 		alias: {
 			port: 'p',
 			hostname: ['h', 'host'],
