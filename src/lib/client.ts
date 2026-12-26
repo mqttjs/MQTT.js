@@ -701,6 +701,15 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _incomingQoS2Ids: Set<number>
 
+	/**
+	 * Message ids whose outgoing store entry is still being deleted. The
+	 * request is done with and no `outgoing` entry holds the id any more, but
+	 * `outgoingStore.del` has not called back yet. The id stays reserved until
+	 * it does [MQTT-2.2.1-3], and the store replay skips the entry that is on
+	 * its way out instead of sending it again.
+	 */
+	private _storeDeletingIds: Set<number>
+
 	/** `properties.receiveMaximum`, validated and latched at construction */
 	private _receiveMaximum: number
 
@@ -898,6 +907,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// Inflight callbacks
 		this.outgoing = {}
 
+		// Ids whose outgoing store entry is still being deleted
+		this._storeDeletingIds = new Set()
+
 		// True if connection is first time.
 		this._firstConnection = true
 
@@ -1034,7 +1046,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		let id: number | null = null
 		for (let attempt = 0; attempt < 65535; attempt++) {
 			const candidate = this.messageIdProvider.allocate()
-			if (candidate === null || !this.outgoing[candidate]) {
+			if (
+				candidate === null ||
+				(!this.outgoing[candidate] &&
+					!this._storeDeletingIds.has(candidate))
+			) {
 				id = candidate
 				break
 			}
@@ -2965,7 +2981,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		delete this.outgoing[messageId]
 		// the store may not hold the packet yet: its error is not the one to report
+		this._storeDeletingIds.add(messageId)
 		this.outgoingStore.del({ messageId }, () => {
+			this._storeDeletingIds.delete(messageId)
 			this.messageIdProvider.deallocate(messageId)
 			// async: store replay sends its next publish from this callback
 			setImmediate(() => {
@@ -3395,6 +3413,16 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
+				// Already acknowledged: the store entry is only waiting for
+				// `del` to complete (see `_storeDeletingIds`). Sending it
+				// again would tie a new request to an old acknowledgement.
+				if (this._storeDeletingIds.has(packet2.messageId)) {
+					this._packetIdsDuringStoreProcessing[packet2.messageId] =
+						true
+					storeDeliver()
+					return
+				}
+
 				// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
 				// it is not session state; a stored PUBREL was always sent.
 				const neverSent = packet2.cmd === 'publish' && !packet2.dup
@@ -3531,7 +3559,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			(packet as IPublishPacket).topic,
 			pending ? 'callback failed' : 'no pending callback',
 		)
+		this._storeDeletingIds.add(messageId)
 		this.outgoingStore.del({ messageId }, (err) => {
+			this._storeDeletingIds.delete(messageId)
 			if (err) {
 				this.log(
 					'_discardOutgoingSessionPacket :: del error for messageId %d: %o',
@@ -3564,7 +3594,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		cb: PacketCallback,
 	) {
 		delete this.outgoing[messageId]
+		// The id stays reserved until the store no longer holds the packet
+		// [MQTT-2.2.1-3]: the connection can drop, and a replay read the
+		// entry, before `del` calls back.
+		this._storeDeletingIds.add(messageId)
 		this.outgoingStore.del({ messageId }, (err, packet) => {
+			this._storeDeletingIds.delete(messageId)
 			cb(err, packet)
 			this.messageIdProvider.deallocate(messageId)
 			this._invokeStoreProcessingQueue()
