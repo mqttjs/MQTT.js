@@ -2971,6 +2971,12 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			setImmediate(() => {
 				entry.cb(err)
 				this._invokeStoreProcessingQueue()
+				if (
+					this.disconnecting &&
+					Object.keys(this.outgoing).length === 0
+				) {
+					this.emit('outgoingEmpty')
+				}
 			})
 		})
 	}
@@ -3499,17 +3505,30 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/**
 	 * Sends a stored PUBLISH that was never sent, after marking its stored
-	 * copy as sent (DUP 1, see `_storeAndSend`).
+	 * copy as sent (DUP 1, see `_storeAndSend`). Refuses to send when the
+	 * store rejects the update, so a later replay cannot resend it with DUP 0
+	 * ([MQTT-3.3.1-1]) or after a lost MQTT 5 session ([MQTT-3.2.2-5]).
 	 */
 	private _sendNeverSentPacket(packet: IPublishPacket) {
+		const { messageId } = packet
+		const { stream } = this
+		const entry = this.outgoing[messageId]
 		// put first: `_sendPacket` may apply a Topic Alias to `packet`
 		this.outgoingStore.put({ ...packet, dup: true }, (err) => {
 			if (err) {
 				this.log(
-					'_sendNeverSentPacket :: put error for messageId %d, sending anyway: %o',
-					packet.messageId,
+					'_sendNeverSentPacket :: put error for messageId %d, not sending: %o',
+					messageId,
 					err,
 				)
+				if (
+					this.connected &&
+					this.stream === stream &&
+					this.outgoing[messageId] === entry
+				) {
+					this._failPublish(packet, err, this.noop)
+				}
+				return
 			}
 			this._sendPacket(packet, undefined, undefined, true)
 		})
