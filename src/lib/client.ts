@@ -61,6 +61,8 @@ const MAX_RECEIVE_MAXIMUM = 0xffff
 interface OutgoingStoreDeleteState {
 	/** Ids reserved for `del` calls that have not completed yet. */
 	pendingIds: Set<number>
+	/** Provider generation registered for each pending delete. */
+	providerGenerations: Map<number, number>
 	/** Delete markers held for the lifetime of each active replay snapshot. */
 	replayDeletedIds: Set<Set<number>>
 }
@@ -715,6 +717,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * `createStream()` snapshots can outlive a completed `del` callback.
 	 */
 	private _storeDeleteStates: WeakMap<IStore, OutgoingStoreDeleteState>
+
+	/** Changes whenever CONNACK clears the provider's current reservations. */
+	private _messageIdProviderGeneration = 0
 
 	/** `properties.receiveMaximum`, validated and latched at construction */
 	private _receiveMaximum: number
@@ -2992,9 +2997,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// the store may not hold the packet yet: its error is not the one to report
 		const outgoingStore = this.outgoingStore
 		this._deleteOutgoingStorePacket(outgoingStore, messageId, () => {
-			if (this.outgoingStore === outgoingStore) {
-				this.messageIdProvider.deallocate(messageId)
-			}
+			this._deallocateOutgoingStoreId(outgoingStore, messageId)
 			// async: store replay sends its next publish from this callback
 			setImmediate(() => {
 				entry.cb(err)
@@ -3364,6 +3367,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		this.messageIdProvider.clear()
+		this._messageIdProviderGeneration++
 		// Restore every current-store reservation eagerly. Besides keeping a
 		// tracking provider's view consistent, this avoids scanning and freeing
 		// the same large pending-delete backlog on every `_nextId()` call.
@@ -3373,6 +3377,10 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (currentDeleteState) {
 			for (const messageId of currentDeleteState.pendingIds) {
 				this.messageIdProvider.register(messageId)
+				currentDeleteState.providerGenerations.set(
+					messageId,
+					this._messageIdProviderGeneration,
+				)
 			}
 		}
 
@@ -3630,6 +3638,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					),
 				)
 			}
+			this._deallocateOutgoingStoreId(outgoingStore, messageId)
 			// a synchronous store would otherwise recurse once per packet
 			nextTick(next)
 		})
@@ -3643,11 +3652,27 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		if (!state) {
 			state = {
 				pendingIds: new Set(),
+				providerGenerations: new Map(),
 				replayDeletedIds: new Set(),
 			}
 			this._storeDeleteStates.set(outgoingStore, state)
 		}
 		return state
+	}
+
+	/** Release a delete's provider reservation if this generation owns it. */
+	private _deallocateOutgoingStoreId(
+		outgoingStore: IStore,
+		messageId: number,
+	) {
+		const state = this._storeDeleteStates.get(outgoingStore)
+		if (
+			state?.providerGenerations.get(messageId) ===
+			this._messageIdProviderGeneration
+		) {
+			this.messageIdProvider.deallocate(messageId)
+		}
+		state?.providerGenerations.delete(messageId)
 	}
 
 	/** Delete through one store and release only its allocator reservation. */
@@ -3656,20 +3681,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		messageId: number,
 		cb: PacketCallback,
 	) {
-		// Store.del removes the entry before invoking cb, synchronously. No
-		// replay can observe an in-flight delete on this hot path, so avoid
-		// creating or updating any bookkeeping for the built-in store.
-		if (
-			outgoingStore instanceof Store &&
-			outgoingStore.del === Store.prototype.del
-		) {
-			outgoingStore.del({ messageId }, cb)
-			return
-		}
-
 		const state = this._getStoreDeleteState(outgoingStore)
 		const { pendingIds, replayDeletedIds } = state
 		pendingIds.add(messageId)
+		state.providerGenerations.set(
+			messageId,
+			this._messageIdProviderGeneration,
+		)
 		for (const deletedIds of replayDeletedIds) {
 			deletedIds.add(messageId)
 		}
@@ -3683,6 +3701,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			})
 		} catch (err) {
 			pendingIds.delete(messageId)
+			state.providerGenerations.delete(messageId)
 			for (const deletedIds of replayDeletedIds) {
 				deletedIds.delete(messageId)
 			}
@@ -3724,9 +3743,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			messageId,
 			(err, packet) => {
 				cb(err, packet)
-				if (this.outgoingStore === outgoingStore) {
-					this.messageIdProvider.deallocate(messageId)
-				}
+				this._deallocateOutgoingStoreId(outgoingStore, messageId)
 				this._invokeStoreProcessingQueue()
 			},
 		)

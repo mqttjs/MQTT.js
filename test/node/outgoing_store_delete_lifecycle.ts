@@ -26,6 +26,60 @@ class SlowDeleteStore extends Store {
 	}
 }
 
+class ScheduledDeleteStore extends Store {
+	started: number[] = []
+	completed: number[] = []
+
+	constructor(private readonly delays: Record<number, number>) {
+		super({ clean: false })
+	}
+
+	del(packet: { messageId: number }, cb: any) {
+		this.started.push(packet.messageId)
+		setTimeout(() => {
+			super.del(packet, (err, deletedPacket) => {
+				this.completed.push(packet.messageId)
+				cb(err, deletedPacket)
+			})
+		}, this.delays[packet.messageId] ?? 0).unref()
+		return this
+	}
+}
+
+/** Unique provider that records calls whose documented precondition fails. */
+class LeaseCheckingProvider extends UniqueMessageIdProvider {
+	unexpectedDeallocations: number[] = []
+	private occupiedIds = new Set<number>()
+
+	allocate() {
+		const id = super.allocate()
+		if (id !== null) {
+			this.occupiedIds.add(id)
+		}
+		return id
+	}
+
+	register(messageId: number) {
+		const registered = super.register(messageId)
+		if (registered) {
+			this.occupiedIds.add(messageId)
+		}
+		return registered
+	}
+
+	deallocate(messageId: number) {
+		if (!this.occupiedIds.delete(messageId)) {
+			this.unexpectedDeallocations.push(messageId)
+		}
+		super.deallocate(messageId)
+	}
+
+	clear() {
+		this.occupiedIds.clear()
+		super.clear()
+	}
+}
+
 class ThrowOnceDeleteStore extends Store {
 	failSyncOnce = true
 
@@ -307,6 +361,126 @@ describe('outgoing store delete lifecycle', () => {
 					{ connection: 1, dup: false },
 					{ connection: 2, dup: true },
 				])
+			} finally {
+				await closeAll(client, server)
+			}
+		},
+	)
+
+	it(
+		'releases a discarded session id after an asynchronous store delete',
+		{ timeout: 5000 },
+		async () => {
+			const server = new MqttServer((peer) => {
+				peer.on('connect', () => {
+					peer.connack({ reasonCode: 0, sessionPresent: false })
+				})
+				peer.on('publish', (packet) => {
+					peer.puback({ messageId: packet.messageId })
+				})
+				peer.on('error', () => {})
+			})
+			let client: MqttClient | undefined
+			try {
+				server.listen(0, '127.0.0.1')
+				await once(server, 'listening')
+				const { port } = server.address() as AddressInfo
+				const store = new ScheduledDeleteStore({ 1: 10 })
+				store.put(
+					{
+						cmd: 'publish',
+						topic: 'discarded',
+						payload: Buffer.from('old'),
+						qos: 1,
+						dup: true,
+						retain: false,
+						messageId: 1,
+					},
+					() => {},
+				)
+				client = connectClient({
+					port,
+					clientId: 'discard-delete-lease',
+					outgoingStore: store,
+					protocolVersion: 5,
+					messageIdProvider: new UniqueMessageIdProvider(),
+				})
+				await once(client, 'connect')
+				client.publish('after-discard', 'new', { qos: 1 })
+				assert.equal(
+					client.getLastMessageId(),
+					1,
+					'the discarded id is available for the next publish',
+				)
+			} finally {
+				await closeAll(client, server)
+			}
+		},
+	)
+
+	it(
+		'balances a delete completed after store replacement without a stale deallocation',
+		{ timeout: 5000 },
+		async () => {
+			let connections = 0
+			const provider = new LeaseCheckingProvider()
+			const server = new MqttServer((peer) => {
+				const connection = ++connections
+				peer.on('connect', () => {
+					const acknowledge = () =>
+						peer.connack({ returnCode: 0, sessionPresent: true })
+					if (connection === 2) {
+						setTimeout(acknowledge, 120).unref()
+					} else {
+						acknowledge()
+					}
+				})
+				peer.on('publish', (packet) => {
+					peer.puback({ messageId: packet.messageId })
+				})
+				peer.on('error', () => {})
+			})
+			let client: MqttClient | undefined
+			try {
+				server.listen(0, '127.0.0.1')
+				await once(server, 'listening')
+				const { port } = server.address() as AddressInfo
+				const oldStore = new ScheduledDeleteStore({ 1: 60, 2: 180 })
+				client = connectClient({
+					port,
+					clientId: 'replacement-delete-lease',
+					outgoingStore: oldStore,
+					messageIdProvider: provider,
+				})
+				await once(client, 'connect')
+				client.publish('old-1', 'one', { qos: 1 })
+				client.publish('old-2', 'two', { qos: 1 })
+				await until(() => oldStore.started.length === 2)
+				server.connectionList.forEach((socket) => socket.destroy())
+				await until(() => !client.connected)
+
+				const replacementStore = new Store({ clean: false })
+				const connected = once(client, 'connect')
+				client.reconnect({ outgoingStore: replacementStore })
+				// The first delete finishes after replacement but before the
+				// delayed second CONNACK. Its original reservation must be released.
+				await until(() => oldStore.completed.includes(1))
+				const originalId = provider.allocate()
+				assert.equal(originalId, 1)
+				provider.deallocate(originalId)
+
+				// CONNACK clears the provider. New requests can allocate and free
+				// the same ids before oldStore's second delete completes.
+				await connected
+				for (const topic of ['new-1', 'new-2']) {
+					await new Promise<void>((resolve, reject) => {
+						client.publish(topic, 'new', { qos: 1 }, (err) =>
+							err ? reject(err) : resolve(),
+						)
+					})
+				}
+				await until(() => oldStore.completed.includes(2))
+				assert.deepEqual(provider.unexpectedDeallocations, [])
 			} finally {
 				await closeAll(client, server)
 			}
