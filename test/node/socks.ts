@@ -3,6 +3,7 @@ import { EventEmitter, once } from 'events'
 import fs from 'fs'
 import { type AddressInfo, createServer, type Server, type Socket } from 'net'
 import { describe, it, mock, afterEach, beforeEach } from 'node:test'
+import { networkInterfaces } from 'os'
 import path from 'path'
 import tls from 'tls'
 import openSocks from 'src/lib/connect/socks'
@@ -11,6 +12,10 @@ import MockServer5 from './helpers/socks5_server'
 
 const KEY = path.join(__dirname, 'helpers', 'tls-key.pem')
 const CERT = path.join(__dirname, 'helpers', 'tls-cert.pem')
+
+const hasIPv6Loopback = Object.values(networkInterfaces())
+	.flat()
+	.some((info) => info?.address === '::1')
 
 describe('SOCKS layer', { timeout: 1000 }, () => {
 	let server5!: MockServer5
@@ -373,6 +378,22 @@ describe('SOCKS layer', { timeout: 1000 }, () => {
 
 		assert.strictEqual(lookup.mock.callCount(), 0)
 	})
+
+	it(
+		'should connect to a proxy given by its IPv6 address',
+		{ skip: !hasIPv6Loopback && 'no IPv6 loopback address' },
+		async () => {
+			const port = await server5.start('::1')
+
+			const stream = openSocks('foo.bar', 1883, `socks5h://[::1]:${port}`)
+
+			await server5.connect
+
+			stream.destroy()
+
+			assert.strictEqual(server5.destinationAddress(), 'foo.bar')
+		},
+	)
 
 	it('should connect TLS over a SOCKS proxy', async () => {
 		const port = await server5.start()

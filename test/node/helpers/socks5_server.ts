@@ -30,8 +30,8 @@ export default class MockServer5 {
 		})
 	}
 
-	start(): Promise<number> {
-		this.server.listen(undefined, 'localhost')
+	start(host = 'localhost'): Promise<number> {
+		this.server.listen(undefined, host)
 
 		this.server.on('connection', this.onConnection)
 

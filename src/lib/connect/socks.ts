@@ -149,7 +149,8 @@ function parseSocksUrl(url: string): [SocksProxy, boolean] {
 	}
 
 	const proxy: SocksProxy = {
-		host: parsedUrl.hostname,
+		// The brackets of an IPv6 address are URL syntax, not part of the host
+		host: parsedUrl.hostname.replace(/^\[|\]$/g, ''),
 		port,
 		type,
 	}
