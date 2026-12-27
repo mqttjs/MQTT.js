@@ -58,6 +58,15 @@ const setImmediate =
 /** MQTT 5 Receive Maximum is a 16 bit value, and 65535 when not given */
 const MAX_RECEIVE_MAXIMUM = 0xffff
 
+interface OutgoingStoreDeleteState {
+	/** Ids reserved for `del` calls that have not completed yet. */
+	pendingIds: Set<number>
+	/** Provider generation registered for each pending delete. */
+	providerGenerations: Map<number, number>
+	/** Delete markers held for the lifetime of each active replay snapshot. */
+	replayDeletedIds: Set<Set<number>>
+}
+
 /** MQTT 5 reason code 0x93 */
 const RECEIVE_MAXIMUM_EXCEEDED = 147
 
@@ -701,6 +710,17 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 */
 	private _incomingQoS2Ids: Set<number>
 
+	/**
+	 * Pending outgoing store deletes, partitioned by store. `reconnect()` can
+	 * replace the store, so a previous store's delete must not affect its
+	 * replacement. Each active replay also retains its own delete markers:
+	 * `createStream()` snapshots can outlive a completed `del` callback.
+	 */
+	private _storeDeleteStates: WeakMap<IStore, OutgoingStoreDeleteState>
+
+	/** Changes whenever CONNACK clears the provider's current reservations. */
+	private _messageIdProviderGeneration = 0
+
 	/** `properties.receiveMaximum`, validated and latched at construction */
 	private _receiveMaximum: number
 
@@ -898,6 +918,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		// Inflight callbacks
 		this.outgoing = {}
 
+		// Outgoing store delete state is retained per store and lazily created
+		this._storeDeleteStates = new WeakMap()
+
 		// True if connection is first time.
 		this._firstConnection = true
 
@@ -1025,8 +1048,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 	/**
 	 * _nextId
-	 * Skips ids that are still in flight [MQTT-2.2.1-3]: a provider such as
-	 * the default one does not track which ids are in use.
+	 * Skips ids that are still in flight or reserved by the current outgoing
+	 * store [MQTT-2.2.1-3]: a provider such as the default one does not track
+	 * which ids are in use.
 	 * @return unsigned int, or null when every id is in flight
 	 */
 	private _nextId(): number | null {
@@ -1034,7 +1058,13 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		let id: number | null = null
 		for (let attempt = 0; attempt < 65535; attempt++) {
 			const candidate = this.messageIdProvider.allocate()
-			if (candidate === null || !this.outgoing[candidate]) {
+			if (
+				candidate === null ||
+				(!this.outgoing[candidate] &&
+					!this._storeDeleteStates
+						.get(this.outgoingStore)
+						?.pendingIds.has(candidate))
+			) {
 				id = candidate
 				break
 			}
@@ -2965,8 +2995,9 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 		delete this.outgoing[messageId]
 		// the store may not hold the packet yet: its error is not the one to report
-		this.outgoingStore.del({ messageId }, () => {
-			this.messageIdProvider.deallocate(messageId)
+		const outgoingStore = this.outgoingStore
+		this._deleteOutgoingStorePacket(outgoingStore, messageId, () => {
+			this._deallocateOutgoingStoreId(outgoingStore, messageId)
 			// async: store replay sends its next publish from this callback
 			setImmediate(() => {
 				entry.cb(err)
@@ -3336,6 +3367,22 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		}
 
 		this.messageIdProvider.clear()
+		this._messageIdProviderGeneration++
+		// Restore every current-store reservation eagerly. Besides keeping a
+		// tracking provider's view consistent, this avoids scanning and freeing
+		// the same large pending-delete backlog on every `_nextId()` call.
+		const currentDeleteState = this._storeDeleteStates.get(
+			this.outgoingStore,
+		)
+		if (currentDeleteState) {
+			for (const messageId of currentDeleteState.pendingIds) {
+				this.messageIdProvider.register(messageId)
+				currentDeleteState.providerGenerations.set(
+					messageId,
+					this._messageIdProviderGeneration,
+				)
+			}
+		}
 
 		// before `_setupKeepaliveManager`: `keepalive` only reports the broker
 		// `serverKeepAlive` once the connection is up, see the getter
@@ -3345,32 +3392,42 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 
 		/** check if there are packets in outgoing store and stream them */
 		const startStreamProcess = () => {
-			let outStore = this.outgoingStore.createStream()
+			const outgoingStore = this.outgoingStore
+			let outStore = outgoingStore.createStream()
+			const deleteState = this._getStoreDeleteState(outgoingStore)
+			// A createStream() snapshot can outlive `del`. Seed this stream's
+			// markers now and keep adding them until the snapshot is disposed.
+			const deletedIds = new Set(deleteState.pendingIds)
+			deleteState.replayDeletedIds.add(deletedIds)
 
 			/** destroy the outgoing store stream */
 			const remove = () => {
-				outStore.destroy()
-				outStore = null
-				this._flushStoreProcessingQueue()
+				if (outStore) {
+					const stream = outStore
+					outStore = null
+					stream.destroy()
+				}
 				clearStoreProcessing()
+				this._flushStoreProcessingQueue()
 			}
 
 			/** stop store processing and clear packets id processed */
 			const clearStoreProcessing = () => {
 				this._storeProcessing = false
 				this._packetIdsDuringStoreProcessing = {}
+				deleteState.replayDeletedIds.delete(deletedIds)
 			}
 
 			// true from stream creation to clearStoreProcessing: new packets queue behind the replay
 			this._storeProcessing = true
 
 			this.once('close', remove)
-			outStore.on('error', (err) => {
-				clearStoreProcessing()
-				this._flushStoreProcessingQueue()
+			const handleStoreError = (err: Error) => {
 				this.removeListener('close', remove)
+				remove()
 				this.emit('error', err)
-			})
+			}
+			outStore.on('error', handleStoreError)
 
 			/** Read next packet in outgoing store and send it */
 			const storeDeliver = () => {
@@ -3379,71 +3436,100 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					return
 				}
 
-				const packet2 = outStore.read(1)
-
-				let cb: PacketCallback
-
-				if (!packet2) {
-					// read when data is available in the future
-					outStore.once('readable', storeDeliver)
-					return
-				}
-
-				// Skip already processed store packets
-				if (this._packetIdsDuringStoreProcessing[packet2.messageId]) {
-					storeDeliver()
-					return
-				}
-
-				// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
-				// it is not session state; a stored PUBREL was always sent.
-				const neverSent = packet2.cmd === 'publish' && !packet2.dup
-
-				if (discardOutgoingSession && !neverSent) {
-					this._discardOutgoingSessionPacket(packet2, storeDeliver)
-					return
-				}
-
-				// Avoid unnecessary stream read operations when disconnected
-				if (!this.disconnecting && !this.reconnectTimer) {
-					cb = this.outgoing[packet2.messageId]
-						? this.outgoing[packet2.messageId].cb
-						: null
-					this.outgoing[packet2.messageId] = {
-						volatile: false,
-						// the outgoing store holds publishes and pubrels, and
-						// the two are waiting for different acks
-						cmd: packet2.cmd as PendingCommand,
-						cb(err, status) {
-							// Ensure that the original callback passed in to publish gets invoked
-							if (cb) {
-								cb(err, status)
-							}
-
-							storeDeliver()
-						},
+				try {
+					let packet2 = outStore.read(1)
+					// Drain skipped entries iteratively: thousands of deletes can be
+					// pending in one snapshot, so recursion can overflow the stack.
+					while (packet2) {
+						if (
+							this._packetIdsDuringStoreProcessing[
+								packet2.messageId
+							]
+						) {
+							packet2 = outStore.read(1)
+							continue
+						}
+						// Completed locally before or during this replay. Its own
+						// marker lives on even if `del` has already called back.
+						if (deletedIds.has(packet2.messageId)) {
+							this._packetIdsDuringStoreProcessing[
+								packet2.messageId
+							] = true
+							packet2 = outStore.read(1)
+							continue
+						}
+						break
 					}
-					this._packetIdsDuringStoreProcessing[packet2.messageId] =
-						true
-					if (this.messageIdProvider.register(packet2.messageId)) {
-						if (neverSent) {
-							this._sendNeverSentPacket(packet2 as IPublishPacket)
+
+					let cb: PacketCallback
+
+					if (!packet2) {
+						// read when data is available in the future
+						outStore.once('readable', storeDeliver)
+						return
+					}
+
+					// A stored PUBLISH with DUP 0 was never sent (`_storeAndSend`), so
+					// it is not session state; a stored PUBREL was always sent.
+					const neverSent = packet2.cmd === 'publish' && !packet2.dup
+
+					if (discardOutgoingSession && !neverSent) {
+						this._discardOutgoingSessionPacket(
+							packet2,
+							outgoingStore,
+							storeDeliver,
+						)
+						return
+					}
+
+					// Avoid unnecessary stream read operations when disconnected
+					if (!this.disconnecting && !this.reconnectTimer) {
+						cb = this.outgoing[packet2.messageId]
+							? this.outgoing[packet2.messageId].cb
+							: null
+						this.outgoing[packet2.messageId] = {
+							volatile: false,
+							// the outgoing store holds publishes and pubrels, and
+							// the two are waiting for different acks
+							cmd: packet2.cmd as PendingCommand,
+							cb(err, status) {
+								// Ensure that the original callback passed in to publish gets invoked
+								if (cb) {
+									cb(err, status)
+								}
+
+								storeDeliver()
+							},
+						}
+						this._packetIdsDuringStoreProcessing[
+							packet2.messageId
+						] = true
+						if (
+							this.messageIdProvider.register(packet2.messageId)
+						) {
+							if (neverSent) {
+								this._sendNeverSentPacket(
+									packet2 as IPublishPacket,
+								)
+							} else {
+								this._sendPacket(
+									packet2,
+									undefined,
+									undefined,
+									true,
+								)
+							}
 						} else {
-							this._sendPacket(
-								packet2,
-								undefined,
-								undefined,
-								true,
+							this.log(
+								'messageId: %d has already used.',
+								packet2.messageId,
 							)
 						}
-					} else {
-						this.log(
-							'messageId: %d has already used.',
-							packet2.messageId,
-						)
+					} else if (outStore.destroy) {
+						outStore.destroy()
 					}
-				} else if (outStore.destroy) {
-					outStore.destroy()
+				} catch (err) {
+					handleStoreError(err as Error)
 				}
 			}
 
@@ -3456,8 +3542,8 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					}
 				}
 				this.removeListener('close', remove)
+				clearStoreProcessing()
 				if (allProcessed) {
-					clearStoreProcessing()
 					this._invokeAllStoreProcessingQueue()
 					this.emit('connect', packet)
 				} else {
@@ -3519,7 +3605,11 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 	 * Drops a stored packet of a session the broker no longer has and fails
 	 * its pending callback, then calls `next`.
 	 */
-	private _discardOutgoingSessionPacket(packet: Packet, next: () => void) {
+	private _discardOutgoingSessionPacket(
+		packet: Packet,
+		outgoingStore: IStore,
+		next: () => void,
+	) {
 		const { messageId } = packet
 		const pending = this.outgoing[messageId]
 		delete this.outgoing[messageId]
@@ -3531,7 +3621,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 			(packet as IPublishPacket).topic,
 			pending ? 'callback failed' : 'no pending callback',
 		)
-		this.outgoingStore.del({ messageId }, (err) => {
+		this._deleteOutgoingStorePacket(outgoingStore, messageId, (err) => {
 			if (err) {
 				this.log(
 					'_discardOutgoingSessionPacket :: del error for messageId %d: %o',
@@ -3548,9 +3638,75 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 					),
 				)
 			}
+			this._deallocateOutgoingStoreId(outgoingStore, messageId)
 			// a synchronous store would otherwise recurse once per packet
 			nextTick(next)
 		})
+	}
+
+	/** Return the retained delete state for one store, creating it once. */
+	private _getStoreDeleteState(
+		outgoingStore: IStore,
+	): OutgoingStoreDeleteState {
+		let state = this._storeDeleteStates.get(outgoingStore)
+		if (!state) {
+			state = {
+				pendingIds: new Set(),
+				providerGenerations: new Map(),
+				replayDeletedIds: new Set(),
+			}
+			this._storeDeleteStates.set(outgoingStore, state)
+		}
+		return state
+	}
+
+	/** Release a delete's provider reservation if this generation owns it. */
+	private _deallocateOutgoingStoreId(
+		outgoingStore: IStore,
+		messageId: number,
+	) {
+		const state = this._storeDeleteStates.get(outgoingStore)
+		if (
+			state?.providerGenerations.get(messageId) ===
+			this._messageIdProviderGeneration
+		) {
+			this.messageIdProvider.deallocate(messageId)
+		}
+		state?.providerGenerations.delete(messageId)
+	}
+
+	/** Delete through one store and release only its allocator reservation. */
+	private _deleteOutgoingStorePacket(
+		outgoingStore: IStore,
+		messageId: number,
+		cb: PacketCallback,
+	) {
+		const state = this._getStoreDeleteState(outgoingStore)
+		const { pendingIds, replayDeletedIds } = state
+		pendingIds.add(messageId)
+		state.providerGenerations.set(
+			messageId,
+			this._messageIdProviderGeneration,
+		)
+		for (const deletedIds of replayDeletedIds) {
+			deletedIds.add(messageId)
+		}
+		// A CONNACK may have cleared the provider after the request was first
+		// allocated. Registering balances deallocation after the delete.
+		this.messageIdProvider.register(messageId)
+		try {
+			outgoingStore.del({ messageId }, (err, packet) => {
+				pendingIds.delete(messageId)
+				cb(err, packet)
+			})
+		} catch (err) {
+			pendingIds.delete(messageId)
+			state.providerGenerations.delete(messageId)
+			for (const deletedIds of replayDeletedIds) {
+				deletedIds.delete(messageId)
+			}
+			throw err
+		}
 	}
 
 	/**
@@ -3564,10 +3720,32 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		cb: PacketCallback,
 	) {
 		delete this.outgoing[messageId]
-		this.outgoingStore.del({ messageId }, (err, packet) => {
-			cb(err, packet)
-			this.messageIdProvider.deallocate(messageId)
-			this._invokeStoreProcessingQueue()
-		})
+		const outgoingStore = this.outgoingStore
+		// Preserve the original synchronous path without a helper call or
+		// per-packet bookkeeping. Custom stores use the lifecycle tracking below.
+		if (
+			outgoingStore instanceof Store &&
+			outgoingStore.del === Store.prototype.del
+		) {
+			outgoingStore.del({ messageId }, (err, packet) => {
+				cb(err, packet)
+				this.messageIdProvider.deallocate(messageId)
+				this._invokeStoreProcessingQueue()
+			})
+			return
+		}
+
+		// The protocol ack has completed, but this store can still replay the
+		// entry until its `del` callback. Keep its id reserved locally so the
+		// stale entry and a new request cannot coexist [MQTT-2.2.1-3].
+		this._deleteOutgoingStorePacket(
+			outgoingStore,
+			messageId,
+			(err, packet) => {
+				cb(err, packet)
+				this._deallocateOutgoingStoreId(outgoingStore, messageId)
+				this._invokeStoreProcessingQueue()
+			},
+		)
 	}
 }
