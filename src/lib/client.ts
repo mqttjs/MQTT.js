@@ -1378,6 +1378,26 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._authenticationMethod =
 			connectPacket.properties?.authenticationMethod
 
+		// the will topic is a Topic Name: wildcards MUST NOT be used within
+		// a Topic Name [MQTT-4.7.1-1], and a UTF-8 Encoded String MUST NOT
+		// include U+0000 [MQTT-1.5.4-2]. The encoder only refuses an empty
+		// will topic, so refuse these here like an encoder refusal: sending
+		// them would only make the broker close the connection.
+		const willTopic = connectPacket.will?.topic
+		if (
+			typeof willTopic === 'string' &&
+			(willTopic.includes('+') ||
+				willTopic.includes('#') ||
+				willTopic.includes('\0'))
+		) {
+			this.log('connect :: refused, Invalid will topic')
+			this._stopReconnecting()
+			this._cleanUp(true)
+			// deferred: the first connect() runs inside the constructor
+			nextTick(() => this.emit('error', new Error('Invalid will topic')))
+			return this
+		}
+
 		// per attempt: `transformWsUrl` may change the options before a reconnect
 		const overlong = this._overlongConnectField(connectPacket)
 		if (overlong) {

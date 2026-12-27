@@ -70,6 +70,21 @@ const invalidOptions: {
 		repair: { will: { topic: 'valid/topic', payload: 'hello' } },
 	},
 	{
+		options: { will: { topic: 'valid/#', payload: 'hello' } },
+		message: 'Invalid will topic',
+		repair: { will: { topic: 'valid/topic', payload: 'hello' } },
+	},
+	{
+		options: { will: { topic: 'valid/+', payload: 'hello' } },
+		message: 'Invalid will topic',
+		repair: { will: { topic: 'valid/topic', payload: 'hello' } },
+	},
+	{
+		options: { will: { topic: 'valid/\0topic', payload: 'hello' } },
+		message: 'Invalid will topic',
+		repair: { will: { topic: 'valid/topic', payload: 'hello' } },
+	},
+	{
 		options: { keepalive: -1 },
 		message: 'Invalid keepalive',
 		repair: { keepalive: 0 },
