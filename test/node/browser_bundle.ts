@@ -10,6 +10,27 @@ const { options, esmOptions } = require('../../esbuild.js')
 const PINGREQ = [0xc0, 0]
 
 describe('browser bundle', () => {
+	it('excludes the Node url polyfill and its embedded qs copy (#2090)', async () => {
+		const { metafile, outputFiles } = await build({
+			...esmOptions,
+			write: false,
+			metafile: true,
+		})
+
+		const urlPolyfill = Object.keys(metafile.inputs).find((input) =>
+			input.endsWith('@jspm/core/nodelibs/browser/url.js'),
+		)
+		assert.isUndefined(
+			urlPolyfill,
+			'bundling Node url pulls in an unauditable, outdated copy of qs',
+		)
+		assert.notInclude(
+			outputFiles[0].text,
+			'strictDepth',
+			'browser bundle contains the qs parser embedded by the url polyfill',
+		)
+	})
+
 	it('flushes mqtt-packet writes while timers are suspended (#2053)', async () => {
 		const result = await build({
 			...options,

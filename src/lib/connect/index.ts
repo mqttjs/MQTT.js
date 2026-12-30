@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 import _debug from 'debug'
-import url from 'url'
+import parseBrokerUrl from './parse-url'
 import MqttClient, {
 	type IClientOptions,
 	type MqttClientEventCallbacks,
@@ -73,7 +73,7 @@ function getDefaultWebSocketProtocol(): MqttProtocol {
 function parseAuthOptions(opts: IClientOptions) {
 	if (opts.auth) {
 		// The user name ends at the first colon (RFC 3986 section 3.2.1), so a
-		// password may contain colons. `url.parse` has already decoded `%3A`.
+		// password may contain colons. The URL parser has already decoded `%3A`.
 		const separator = opts.auth.indexOf(':')
 		if (separator !== -1) {
 			opts.username = opts.auth.slice(0, separator)
@@ -84,8 +84,8 @@ function parseAuthOptions(opts: IClientOptions) {
 	}
 }
 
-// url.parse() style objects carry the protocol as 'mqtts:'. Lowercase like
-// url.parse() does, so 'MQTTS' is not mistaken for an unknown, insecure one.
+// Parsed URLs carry the protocol as 'mqtts:'. Lowercase like url.parse() did,
+// so 'MQTTS' is not mistaken for an unknown, insecure one.
 function stripProtocolColon(protocol: MqttProtocol): MqttProtocol {
 	return protocol?.replace(/:$/, '').toLowerCase() as MqttProtocol
 }
@@ -121,7 +121,7 @@ function connect(
 
 	// try to parse the broker url
 	if (brokerUrl && typeof brokerUrl === 'string') {
-		const parsedUrl = url.parse(brokerUrl, true)
+		const parsedUrl = parseBrokerUrl(brokerUrl)
 		const parsedOptions: Partial<IClientOptions> = {}
 		const isRelativeWebSocketUrl =
 			!parsedUrl.protocol &&

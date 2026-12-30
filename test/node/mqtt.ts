@@ -65,6 +65,12 @@ describe('mqtt', () => {
 			c.options.should.have.property('password', 'pa:s:s')
 		})
 
+		it('should reject malformed credential escapes', () => {
+			;(() => {
+				mqtt.connect('ws://u%zz:p@host', { manualConnect: true })
+			}).should.throw('URI malformed')
+		})
+
 		it('should set an empty password when the url auth ends with a colon', () => {
 			const c = mqtt.connect('mqtt://user:@localhost:1883', {
 				manualConnect: true,
@@ -81,6 +87,110 @@ describe('mqtt', () => {
 			c.options.should.have.property('path', '/mqtt')
 			c.options.should.have.property('unixSocket', false)
 			c.end((err) => done(err))
+		})
+
+		it('should preserve query strings in WebSocket paths', () => {
+			const c = mqtt.connect(
+				'ws://localhost:8080/mqtt?transport=ws&token=a+b',
+				{ manualConnect: true },
+			)
+
+			c.options.should.have.property(
+				'path',
+				'/mqtt?transport=ws&token=a+b',
+			)
+			c.options.query['transport'].should.equal('ws')
+			c.options.query['token'].should.equal('a b')
+		})
+
+		it('should keep duplicate query parameters as arrays', () => {
+			const c = mqtt.connect(
+				'mqtt://localhost?clientId=one&clientId=two',
+				{
+					manualConnect: true,
+				},
+			)
+
+			c.options.query['clientId'].should.deepEqual(['one', 'two'])
+		})
+
+		it('should preserve an explicit default WebSocket port', () => {
+			const c = mqtt.connect('ws://localhost:80', { manualConnect: true })
+
+			c.options.should.have.property('port', 80)
+		})
+
+		it('should preserve slashless WebSocket URL path handling', () => {
+			const c = mqtt.connect('ws:/mqtt', { manualConnect: true })
+
+			c.options.should.have.property('path', '/mqtt')
+			c.options.should.have.property('protocol', 'ws')
+		})
+
+		it('should escape protocol-less paths only outside the legacy fast path', () => {
+			for (const [url, path] of [
+				['/mqtt a', '/mqtt%20a'],
+				["/a'b", "/a'b"],
+				["/a'b#fragment", '/a%27b'],
+				["/user@host/a'b", '/user@host/a%27b'],
+			]) {
+				const c = mqtt.connect(url, {
+					forceNativeWebSocket: true,
+					manualConnect: true,
+				})
+				c.options.should.have.property('path', path)
+			}
+		})
+
+		it('should convert internationalized broker hostnames to ASCII', () => {
+			for (const url of [
+				'mqtt://münchen.example',
+				'mqtt:münchen.example',
+			]) {
+				const c = mqtt.connect(url, { manualConnect: true })
+				c.options.should.have.property('host', 'xn--mnchen-3ya.example')
+			}
+		})
+
+		it('should keep the leading slash for IPv6 URLs with a query', () => {
+			for (const [url, path] of [
+				['wx://[::1]?a=1', '/?a=1'],
+				['wx:[::1]?a=1', '/?a=1'],
+				['wx:[::1]', '/'],
+			]) {
+				const c = mqtt.connect(url, {
+					forceNativeWebSocket: true,
+					manualConnect: true,
+				})
+				c.options.should.have.property('path', path)
+			}
+		})
+
+		it('should preserve WebSocket dot segments and escapes in paths', () => {
+			for (const [url, path] of [
+				['ws://host/a/../b?x=1', '/a/../b?x=1'],
+				['wss://host/%2e%2e/a', '/%2e%2e/a'],
+				['ws://host/a b', '/a%20b'],
+				["ws://host/a'b", '/a%27b'],
+				['ws://host/a\tb', '/a%09b'],
+				['ws://host/?x=a\\b', '/?x=a%5Cb'],
+				['ws:path with space', 'path%20with%20space'],
+				['mqtt+unix:host/path with space', '/path%20with%20space'],
+			]) {
+				const c = mqtt.connect(url, { manualConnect: true })
+				c.options.should.have.property('path', path)
+			}
+		})
+
+		it('should ignore empty and malformed query components like querystring.parse', () => {
+			const c = mqtt.connect('mqtt://host/?a=1&&b=2&x=%E0%A4%A&', {
+				manualConnect: true,
+			})
+
+			Object.keys(c.options.query).should.deepEqual(['a', 'b', 'x'])
+			c.options.query['a'].should.equal('1')
+			c.options.query['b'].should.equal('2')
+			c.options.query['x'].should.equal('\ufffd%A')
 		})
 
 		it('should support relative WebSocket URLs when using native WebSocket', function _test(t, done) {
