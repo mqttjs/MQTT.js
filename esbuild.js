@@ -19,6 +19,7 @@ const options = {
     outfile: `${outdir}/mqtt.js`,
     format: 'iife',
     platform: 'browser',
+    external: ['longmemory'],
     globalName: 'mqtt',
     sourcemap: false, // this can be enabled while debugging, if we decide to keep this enabled we should also ship the `src` folder to npm
     plugins: [

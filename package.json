@@ -161,5 +161,8 @@
     "tape": "^5.9.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.8.3"
+  },
+  "optionalDependencies": {
+    "longmemory": "^2.1.6"
   }
 }
