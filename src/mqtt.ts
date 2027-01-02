@@ -8,6 +8,7 @@ import MqttClient from './lib/client'
 import DefaultMessageIdProvider from './lib/default-message-id-provider'
 import UniqueMessageIdProvider from './lib/unique-message-id-provider'
 import Store from './lib/store'
+import LongMemoryStore from './lib/longmemory-store'
 import connect, { connectAsync } from './lib/connect'
 import KeepaliveManager from './lib/KeepaliveManager'
 
@@ -17,11 +18,13 @@ export {
 	connectAsync,
 	MqttClient,
 	Store,
+	LongMemoryStore,
 	DefaultMessageIdProvider,
 	UniqueMessageIdProvider,
 	KeepaliveManager,
 }
 export type { IStore } from './lib/store'
+export type { ILongMemoryStoreOptions } from './lib/longmemory-store'
 export * from './lib/client'
 export * from './lib/shared'
 export * from './lib/validations'
